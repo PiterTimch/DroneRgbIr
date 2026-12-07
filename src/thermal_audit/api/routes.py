@@ -4,7 +4,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import PlainTextResponse, Response
 
-from thermal_audit.api.dependencies import GPU_LOCK, get_audit_service, get_pdf_renderer
+from thermal_audit.api.dependencies import GPU_LOCK, get_audit_service, get_pdf_renderer, list_weights
 from thermal_audit.config import get_settings
 from thermal_audit.services.audit_service import AuditService
 
@@ -19,7 +19,12 @@ async def _process(rgb_file:UploadFile,ir_file:UploadFile,sample_id:str|None,ser
         async with GPU_LOCK: result=await asyncio.to_thread(service.analyze,rgb,ir,sid)
     except ValueError as exc: raise HTTPException(400,str(exc)) from exc
     markdown,model=await asyncio.to_thread(service.markdown,result)
-    return result,markdown,model
+    weight_path=getattr(service.detector,"weights_path",None)
+    if weight_path:
+        weight_id=Path(weight_path).resolve().relative_to(get_settings().weights_dir.resolve()).as_posix()
+    else:
+        weight_id="injected-model"
+    return result,markdown,model,weight_id
 
 
 @router.get("/health")
@@ -30,23 +35,28 @@ async def health():
             import torch
             device="cuda" if torch.cuda.is_available() else "cpu"
         except ImportError: device="cpu"
-    return {"status":"ok","model_type":s.model_type,"weights_path":str(s.supervised_weights_path if s.model_type=="supervised_pt" else s.patchcore_weights_path),"device":device}
+    return {"status":"ok","model_type":s.model_type,"weights_dir":str(s.weights_dir),"available_weights":len(list_weights()),"device":device}
+
+
+@router.get("/weights",summary="Список ваг у папці weights")
+async def weights():
+    return {"weights_dir":str(get_settings().weights_dir),"items":list_weights()}
 
 
 @router.post("/analyze/json")
 async def analyze(rgb_file:UploadFile=File(...),ir_file:UploadFile=File(...),sample_id:str|None=Form(None),service:AuditService=Depends(get_audit_service)):
-    result,_,_=await _process(rgb_file,ir_file,sample_id,service)
-    return {"sample_id":result.sample_id,"generated_at_utc":result.generated_at_utc,"quant_metrics":result.quant_metrics.model_dump()}
+    result,_,_,weight_id=await _process(rgb_file,ir_file,sample_id,service)
+    return {"sample_id":result.sample_id,"generated_at_utc":result.generated_at_utc,"weight_id":weight_id,"quant_metrics":result.quant_metrics.model_dump()}
 
 
 @router.post("/report/markdown",response_class=PlainTextResponse)
 async def markdown(rgb_file:UploadFile=File(...),ir_file:UploadFile=File(...),sample_id:str|None=Form(None),service:AuditService=Depends(get_audit_service)):
-    _,text,model=await _process(rgb_file,ir_file,sample_id,service)
-    return PlainTextResponse(text,media_type="text/markdown; charset=utf-8",headers={"X-AI-Model-Used":model})
+    _,text,model,weight_id=await _process(rgb_file,ir_file,sample_id,service)
+    return PlainTextResponse(text,media_type="text/markdown; charset=utf-8",headers={"X-AI-Model-Used":model,"X-Weights-ID":weight_id})
 
 
 @router.post("/report/pdf")
 async def pdf(rgb_file:UploadFile=File(...),ir_file:UploadFile=File(...),sample_id:str|None=Form(None),service:AuditService=Depends(get_audit_service),renderer=Depends(get_pdf_renderer)):
-    result,text,model=await _process(rgb_file,ir_file,sample_id,service)
+    result,text,model,weight_id=await _process(rgb_file,ir_file,sample_id,service)
     data=await asyncio.to_thread(renderer.render,text,result,model)
-    return Response(data,media_type="application/pdf",headers={"Content-Disposition":f'attachment; filename="energy_audit_{result.sample_id}.pdf"',"X-AI-Model-Used":model})
+    return Response(data,media_type="application/pdf",headers={"Content-Disposition":f'attachment; filename="energy_audit_{result.sample_id}.pdf"',"X-AI-Model-Used":model,"X-Weights-ID":weight_id})

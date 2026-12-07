@@ -23,18 +23,26 @@ def test_health():
         assert client.get("/health").json()["status"]=="ok"
 
 
+def test_swagger_report_forms_expose_weight_id():
+    with TestClient(create_app()) as client:
+        schema=client.get("/openapi.json").json()
+        request_schema=schema["paths"]["/report/markdown"]["post"]["requestBody"]["content"]["multipart/form-data"]["schema"]
+        component=schema["components"]["schemas"][request_schema["$ref"].rsplit("/",1)[-1]]
+        assert "weight_id" in component["properties"]
+
+
 def test_api_json_and_reports(image_pair_bytes):
     rgb,ir=image_pair_bytes
     with client_with_mock() as client:
         data={"rgb_file":("rgb.png",rgb,"image/png"),"ir_file":("ir.png",ir,"image/png")}
-        response=client.post("/analyze/json",files=data)
+        response=client.post("/analyze/json",files=data,data={"weight_id":"fixture.pt"})
         assert response.status_code==200 and "quant_metrics" in response.json()
-        response=client.post("/report/markdown",files=data)
+        response=client.post("/report/markdown",files=data,data={"weight_id":"fixture.pt"})
         assert response.status_code==200 and "## 1" in response.text
-        response=client.post("/report/pdf",files=data)
+        response=client.post("/report/pdf",files=data,data={"weight_id":"fixture.pt"})
         assert response.status_code==200 and response.content.startswith(b"%PDF")
 
 
 def test_api_rejects_empty_file(image_pair_bytes):
     with client_with_mock() as client:
-        assert client.post("/analyze/json",files={"rgb_file":("rgb.png",b"","image/png"),"ir_file":("ir.png",image_pair_bytes[1],"image/png")}).status_code==400
+        assert client.post("/analyze/json",files={"rgb_file":("rgb.png",b"","image/png"),"ir_file":("ir.png",image_pair_bytes[1],"image/png")},data={"weight_id":"fixture.pt"}).status_code==400

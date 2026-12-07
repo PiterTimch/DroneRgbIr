@@ -14,10 +14,25 @@ from thermal_audit.visualization.panel_renderer import PanelRenderer
 
 
 class SupervisedPtDetector(BaseDetector):
-    def __init__(self, settings: Settings, model: nn.Module | None = None):
+    def __init__(self, settings: Settings, model: nn.Module | None = None, weights_path: Path | None = None,
+                 checkpoint: object | None = None):
         self.settings = settings
         self.device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if settings.device == "auto" else settings.device)
-        self.model = model if model is not None else self._load_model(settings.supervised_weights_path)
+        self.weights_path = weights_path or settings.supervised_weights_path
+        self.model = model if model is not None else (self._build_model_from_checkpoint(checkpoint) if checkpoint is not None else self._load_model(self.weights_path))
+        self.input_protocol = getattr(self.model, "input_protocol", None)
+        self.ir_preprocess_config = getattr(self.model, "input_config", None)
+        protocol_code = getattr(self.model, "protocol_code", None)
+        if torch.is_tensor(protocol_code) and int(protocol_code.item()) == 1:
+            from thermal_audit.detectors.supervised_late_arch import InferenceConfig
+            norm_names = ("minmax_frame", "zscore_frame", "percentile_1_99", "bg_subtract")
+            norm_code = int(self.model.ir_norm_code.item())
+            self.ir_preprocess_config = InferenceConfig(
+                img_size=int(self.model.img_size.item()),
+                ir_norm=norm_names[norm_code],
+                ir_bg_sigma=float(self.model.ir_bg_sigma.item()),
+            )
+            self.input_protocol = "rgb_imagenet_ir_training_norm"
         self.model.to(self.device).eval()
         self.renderer = PanelRenderer()
 
@@ -32,33 +47,48 @@ class SupervisedPtDetector(BaseDetector):
             model_kind = str(ckpt.get("model", "unknown"))
             fusion = str(ckpt.get("fusion", "unknown"))
             if model_kind == "supervised" and fusion == "late":
-                raise ValueError(
-                    "Checkpoint є state_dict двогілкової supervised late-fusion моделі "
-                    "(parts.0 та parts.1), а не готовою nn.Module. Для інференсу потрібен "
-                    "клас мережі, яким цей checkpoint навчався; самих ваг недостатньо "
-                    "для відновлення forward-pass. Додайте файл архітектури моделі та "
-                    "підключіть його в _build_model_from_checkpoint()."
-                )
+                from thermal_audit.detectors.supervised_late_arch import load_late_fusion_model
+                return load_late_fusion_model(ckpt)
         raise ValueError("Чекпоінт містить лише state_dict. Підключіть клас архітектури моделі у _build_model_from_checkpoint().")
 
     def _load_model(self, path: Path) -> nn.Module:
         if not path.exists():
             raise FileNotFoundError(f"Не знайдено ваги supervised моделі: {path}")
-        ckpt = torch.load(path, map_location=self.device, weights_only=False)
+        try:
+            scripted = torch.jit.load(str(path), map_location=self.device)
+            return scripted.eval()
+        except Exception:
+            pass
+        try:
+            ckpt = torch.load(path, map_location=self.device, weights_only=False)
+        except Exception as exc:
+            raise ValueError(f"Не вдалося прочитати файл ваг '{path}': {exc}") from exc
         model = ckpt if isinstance(ckpt, nn.Module) else self._build_model_from_checkpoint(ckpt)
         if not isinstance(model, nn.Module):
             raise TypeError("Файл ваг має містити torch.nn.Module або сумісний checkpoint.")
         return model.eval()
 
     def _forward(self, rgb: torch.Tensor, ir: torch.Tensor):
-        try:
-            output = self.model(torch.cat([rgb, ir], dim=1))
-        except (TypeError, RuntimeError):
-            output = self.model(rgb, ir)
+        attempts = (
+            lambda: self.model(torch.cat([rgb, ir], dim=1)),
+            lambda: self.model(rgb, ir),
+            lambda: self.model(rgb),
+            lambda: self.model(ir),
+        )
+        errors = []
+        for call in attempts:
+            try:
+                output = call()
+                break
+            except (TypeError, RuntimeError, ValueError) as exc:
+                errors.append(str(exc))
+        else:
+            raise ValueError("Модель не приймає RGB+IR, окремі RGB/IR або одиночне RGB/IR зображення. " + (errors[-1] if errors else ""))
         if isinstance(output, dict):
             if "amap_ir" in output and "amap_rgb" in output:
                 return self._normalize_map(output["amap_ir"], rgb), self._normalize_map(output["amap_rgb"], rgb)
-            output = output.get("amap", output.get("logits", output.get("out")))
+            output = next((output[key] for key in ("amap", "anomaly_map", "logits", "out", "pred", "prediction") if key in output),
+                          next((value for value in output.values() if torch.is_tensor(value)), None))
         if isinstance(output, (tuple, list)) and len(output) == 2:
             return self._normalize_map(output[0], rgb), self._normalize_map(output[1], rgb)
         if isinstance(output, (tuple, list)): output = output[0]
@@ -66,16 +96,31 @@ class SupervisedPtDetector(BaseDetector):
 
     def _normalize_map(self, output, input_tensor):
         if not torch.is_tensor(output): raise ValueError("Модель повинна повертати тензор карти дефектів.")
-        if output.ndim == 3: output = output.unsqueeze(1)
+        if output.ndim == 1: output = output.unsqueeze(0)
+        if output.ndim == 2:
+            if tuple(output.shape) == tuple(input_tensor.shape[-2:]):
+                output = output[None, None]
+            else:
+                # Classification logits/probabilities become a constant anomaly map.
+                output = output.max(dim=1, keepdim=True).values[:, :, None, None]
+        elif output.ndim == 3:
+            output = output.unsqueeze(1) if output.shape[0] == input_tensor.shape[0] else output.unsqueeze(0)
         if output.shape[1] > 1: output = output.softmax(1)[:, -1:]
         elif output.min() < 0 or output.max() > 1: output = output.sigmoid()
         return F.interpolate(output.float(), size=input_tensor.shape[-2:], mode="bilinear", align_corners=False)[0, 0].cpu().numpy()
 
     def predict(self, rgb_bytes: bytes, ir_bytes: bytes, sample_id: str) -> AnalysisResult:
-        rgb, ir = load_image_pair(rgb_bytes, ir_bytes, self.settings.img_size)
-        mean=np.array([.485,.456,.406],dtype=np.float32); std=np.array([.229,.224,.225],dtype=np.float32)
-        rgb_t=torch.from_numpy((rgb-mean)/std).permute(2,0,1).unsqueeze(0).to(self.device)
-        ir_t=torch.from_numpy((np.repeat(ir[...,None],3,2)-mean)/std).permute(2,0,1).unsqueeze(0).to(self.device)
+        if self.input_protocol == "rgb_imagenet_ir_training_norm":
+            from thermal_audit.detectors.supervised_late_arch import load_late_fusion_pair
+            size=(self.ir_preprocess_config.img_size,self.ir_preprocess_config.img_size)
+            rgb, ir, rgb_net, ir_net = load_late_fusion_pair(rgb_bytes, ir_bytes, size, self.ir_preprocess_config)
+            rgb_t = torch.from_numpy(rgb_net).permute(2,0,1).unsqueeze(0).to(self.device)
+            ir_t = torch.from_numpy(ir_net).unsqueeze(0).unsqueeze(0).to(self.device)
+        else:
+            rgb, ir = load_image_pair(rgb_bytes, ir_bytes, self.settings.img_size)
+            mean=np.array([.485,.456,.406],dtype=np.float32); std=np.array([.229,.224,.225],dtype=np.float32)
+            rgb_t=torch.from_numpy((rgb-mean)/std).permute(2,0,1).unsqueeze(0).to(self.device)
+            ir_t=torch.from_numpy((np.repeat(ir[...,None],3,2)-mean)/std).permute(2,0,1).unsqueeze(0).to(self.device)
         with torch.inference_mode():
             amap_ir,amap_rgb=self._forward(rgb_t,ir_t)
         threshold=self.settings.pixel_threshold

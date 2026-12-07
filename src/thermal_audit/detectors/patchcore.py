@@ -32,12 +32,14 @@ class _WideResNetFeatures(nn.Module):
 
 class PatchCoreDetector(BaseDetector):
     """PatchCore inference using pretrained WRN features and persisted modality banks."""
-    def __init__(self, settings: Settings, extractor: nn.Module | None = None):
+    def __init__(self, settings: Settings, extractor: nn.Module | None = None, checkpoint_path: Path | None = None,
+                 checkpoint: dict | None = None):
         self.settings=settings
         self.device=torch.device(("cuda" if torch.cuda.is_available() else "cpu") if settings.device=="auto" else settings.device)
-        path=settings.patchcore_weights_path
+        path=checkpoint_path or settings.patchcore_weights_path
+        self.weights_path=path
         if not path.exists(): raise FileNotFoundError(f"PatchCore memory bank відсутній: {path}. Підготуйте checkpoint з версією 2.")
-        checkpoint=torch.load(path,map_location="cpu",weights_only=False)
+        checkpoint=checkpoint if checkpoint is not None else torch.load(path,map_location="cpu",weights_only=False)
         if checkpoint.get("version") != 2 or not all(k in checkpoint.get("banks",{}) for k in ("rgb","ir")):
             raise ValueError("Несумісний PatchCore checkpoint: очікується version=2 та банки rgb/ir.")
         self.banks={k:v.to(self.device) for k,v in checkpoint["banks"].items()}

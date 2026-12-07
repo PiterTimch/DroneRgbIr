@@ -12,10 +12,12 @@ thermal_audit_service/
 ├── README.md
 ├── colab_entrypoint.py
 ├── weights/
-│   └── .gitkeep
+│   ├── .gitkeep
+│   └── *.pt / *.pth / *.ckpt / *.jit / *.torchscript
 ├── src/thermal_audit/
 │   ├── __init__.py
 │   ├── config.py
+│   ├── weight_registry.py
 │   ├── domain/
 │   │   ├── __init__.py
 │   │   ├── models.py
@@ -27,6 +29,7 @@ thermal_audit_service/
 │   │   ├── __init__.py
 │   │   ├── base.py
 │   │   ├── supervised_pt.py
+│   │   ├── supervised_late_arch.py
 │   │   ├── patchcore.py
 │   │   └── factory.py
 │   ├── visualization/
@@ -50,14 +53,29 @@ thermal_audit_service/
     ├── conftest.py
     ├── test_detectors.py
     ├── test_reporting.py
-    └── test_api.py
+    ├── test_api.py
+    └── test_weights.py
 ```
 
 ## Заміна моделі
 
-API, use case і формування звітів спілкуються з детектором через `BaseDetector.predict(rgb_bytes, ir_bytes, sample_id)`, який повертає спільний `AnalysisResult`. Вибір робиться параметром `MODEL_TYPE` у `.env`; `DetectorFactory` створює `SupervisedPtDetector` (типово, ваги `weights/supervised.pt`) або `PatchCoreDetector` (окремий checkpoint пам'яті `weights/patchcore_wrn50_v2.pt`). Для переходу між ними достатньо змінити значення `MODEL_TYPE`, маршрути й сервіси змінювати не потрібно.
+API, use case і формування звітів спілкуються з детектором через `BaseDetector.predict(rgb_bytes, ir_bytes, sample_id)`, який повертає спільний `AnalysisResult`. У стандартному режимі `MODEL_TYPE=auto` фабрика визначає формат вибраного checkpoint: TorchScript і готова PyTorch-модель запускаються через універсальний адаптер, PatchCore-банк розпізнається за його метаданими. `MODEL_TYPE=supervised_pt` та `MODEL_TYPE=patchcore` лишаються для примусового вибору стратегії.
 
-`supervised_weights_path` типово вказує на доданий у корінь `supervised_late_seed46_c81349a21c73b56b.pt`. Файл містить два state dict гілок supervised late-fusion і метадані навчання, але не містить готових `nn.Module` чи вихідного коду архітектури. Детектор розпізнає цей формат та видає пояснення замість помилки про відсутні ваги. Для реального інференсу потрібен клас мережі з тренувального проєкту: state dict сам по собі не задає forward-pass. Готовий `torch.nn.Module` або checkpoint із моделлю під ключем `model` завантажується напряму. PatchCore використовує незалежні RGB/IR банки версії 2 і калібровані пороги; побудова банку лишається окремим етапом, а вхід API завжди лише два зображення.
+Усі файли моделей зберігайте в окремій теці `weights/` (вона виключена з Git). `GET /weights` повертає їхні ID. У Swagger скопіюйте ID з цього списку в поле `weight_id` запиту `/analyze/json`, `/report/markdown` або `/report/pdf`. Список оновлюється з теки автоматично; підтеки теж скануються. У відповіді JSON є `weight_id`, а Markdown/PDF містять його у заголовку `X-Weights-ID`.
+
+Детектор завантажує TorchScript-моделі, повні збережені `torch.nn.Module` та supervised late-fusion checkpoint із наданого тренувального коду. Архітектуру відтворено за тренувальною реалізацією, а checkpoint завантажується зі строгим зіставленням усіх параметрів — числові ваги не змінюються й повторне тренування не потрібне. Для моделей із різними інтерфейсами він пробує RGB+IR разом, окремі RGB/IR або кожне зображення окремо; карти сегментації й класифікаційні виходи приводяться до спільного формату. Інші `state_dict` потребують відповідного коду архітектури та preprocessing: один універсальний спосіб запуску довільних ваг технічно неможливий.
+
+Надані supervised late-fusion ваги можна перетворити на один самодостатній TorchScript-файл, який потім так само з’явиться у `GET /weights`:
+
+```bash
+python -m thermal_audit.detectors.supervised_late_arch \
+  weights/supervised_late_seed46_c81349a21c73b56b.pt \
+  weights/supervised_late_torchscript.pt
+```
+
+Після експорту обирайте у Swagger ID з суфіксом `torchscript.pt`; код архітектури вже буде вбудований у файл. Для початкового `.pt` API під’єднує архітектуру з пакета.
+
+PatchCore checkpoint має містити `version=2` та окремі банки `rgb`/`ir`; у режимі `auto` він визначається автоматично.
 
 API доступний за `GET /health`, `POST /analyze/json`, `POST /report/markdown` та `POST /report/pdf`. Запити завантажують файли як `rgb_file` та `ir_file`; `sample_id` є необов'язковим полем форми.
 
@@ -72,7 +90,7 @@ API доступний за `GET /health`, `POST /analyze/json`, `POST /report/m
    pip install -e ".[dev]"
    ```
 
-2. Скопіюйте `.env.example` у `.env`, покладіть ваги `supervised.pt` до `weights/` і за потреби налаштуйте ключі AI. Якщо API-ключів немає, звіт автоматично створюється локальним детермінованим генератором.
+2. Скопіюйте `.env.example` у `.env`, покладіть файли моделей до `weights/` і за потреби налаштуйте ключі AI. Якщо API-ключів немає, звіт автоматично створюється локальним детермінованим генератором.
 
 3. Запустіть API та тести:
 
@@ -85,15 +103,27 @@ API доступний за `GET /health`, `POST /analyze/json`, `POST /report/m
 
 ## Деплой у Google Colab
 
-Скопіюйте директорію проєкту у Colab або клонуйте репозиторій. Потім виконайте:
+Вставте клітинку нижче в чистий Colab runtime. Вона клонує репозиторій, встановить проєкт, попросить завантажити вагу, якщо папка порожня, і запустить API та Cloudflare quick tunnel:
 
-```bash
-pip install -e .
-python colab_entrypoint.py
+```python
+!git clone --depth 1 https://github.com/PiterTimch/DroneRgbIr.git /content/DroneRgbIr
+%cd /content/DroneRgbIr
+!pip install -e .
+
+from pathlib import Path
+weight_dir = Path("weights")
+weight_dir.mkdir(exist_ok=True)
+if not any(p.suffix.lower() in {".pt", ".pth", ".ckpt", ".jit", ".torchscript"} for p in weight_dir.iterdir() if p.is_file()):
+    from google.colab import files
+    for name, data in files.upload().items():
+        target = weight_dir / Path(name).name
+        target.write_bytes(data)
+
+!python colab_entrypoint.py
 ```
 
-Покладіть ваги у `weights/`, за потреби задайте `MODEL_TYPE` та збережіть API-ключі у Colab Secrets з назвами `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` або `DEEPSEEK_API_KEY`. Entrypoint читає ці секрети, запускає Uvicorn та використовує встановлений `cloudflared`, якщо він доступний, для quick tunnel. `/docs` відкриває Swagger UI.
+Після старту відкрийте надруковану адресу `/docs`, викличте `GET /weights`, скопіюйте ID потрібної моделі та вкажіть його у `weight_id` запиту аналізу або звіту. Якщо потрібні AI-звіти, збережіть ключі в Colab Secrets: `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` або `DEEPSEEK_API_KEY`. Без ключів працює локальний fallback.
 
 ## Примітки до прототипу
 
-IR інтенсивність нормується у діапазон 0–1 і сама по собі не є температурою. RGB та IR опрацьовуються незалежно, без реєстрації/суміщення кадрів. Detector supervised зараз інтерпретує один вихід карти як карту для обох модальностей; якщо ваш чекпоінт має окремі голови RGB та IR, контракт виходу слід під'єднати у `_forward` відповідно до формату цієї моделі.
+IR інтенсивність нормується у діапазон 0–1 і сама по собі не є температурою. RGB та IR опрацьовуються незалежно, без реєстрації/суміщення кадрів. Модель з двома виходами може повертати словник `amap_ir`/`amap_rgb` або пару тензорів у цьому порядку.

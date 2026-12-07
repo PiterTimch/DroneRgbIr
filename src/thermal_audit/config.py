@@ -8,8 +8,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
-    model_type: Literal["supervised_pt", "patchcore"] = "supervised_pt"
-    supervised_weights_path: Path = Path("supervised_late_seed46_c81349a21c73b56b.pt")
+    model_type: Literal["auto", "supervised_pt", "patchcore"] = "auto"
+    weights_dir: Path = Path("weights")
+    supervised_weights_path: Path = Path("weights/supervised_late_seed46_c81349a21c73b56b.pt")
     patchcore_weights_path: Path = Path("weights/patchcore_wrn50_v2.pt")
     device: str = "auto"
     img_size: tuple[int, int] = (256, 256)
