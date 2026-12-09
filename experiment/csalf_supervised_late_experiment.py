@@ -71,7 +71,7 @@ def parse_args():
     parser.add_argument("--weights-dir", default="weights", help="Directory with seed42..seed46 .pt checkpoints")
     parser.add_argument("--data-dir", default="", help="Dataset root containing RGB, IR and Label folders")
     parser.add_argument("--source", default=DATA_URL, help="Google Drive URL or file ID for Dataset.zip")
-    parser.add_argument("--output-dir", default="csalf_outputs")
+    parser.add_argument("--output-dir", default="", help="Defaults to experiment/csalf_outputs beside this script")
     parser.add_argument("--work-dir", default=".")
     parser.add_argument("--img-size", type=int, default=256)
     parser.add_argument("--batch-size", type=int, default=8)
@@ -80,6 +80,8 @@ def parse_args():
     parser.add_argument("--split-seed", type=int, default=42)
     parser.add_argument("--ir-outlier-frac", type=float, default=0.05)
     parser.add_argument("--resume", action="store_true", help="Reuse cached branch logits if available")
+    parser.add_argument("--reports-only", action="store_true",
+                        help="Rebuild PDF/Markdown/plots/ZIP from saved metrics and maps; do not run inference or tuning")
     return parser.parse_args()
 
 
@@ -189,49 +191,95 @@ def load_records(root, args, ir_mode):
 
 
 def scene_groups(records, split_seed):
-    """Union visually duplicate frames so adjacent views cannot leak between splits."""
+    """Cluster visual duplicates, tightening thresholds if a cluster gets too large."""
     original_indices = [i for i, record in enumerate(records) if not record["excluded"]]
     active = [records[i] for i in original_indices]
     n = len(active)
     if not n:
         raise RuntimeError("All frames were excluded as IR outliers")
-    parent = list(range(n))
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-    for i in range(n):
-        a = active[i]
-        for j in range(i):
-            b = active[j]
-            ham = int(np.count_nonzero(a["dhash"] != b["dhash"]))
-            similarity = float(np.dot(a["descriptor"], b["descriptor"]))
-            if ham <= 6 or similarity >= 0.92:
-                x, y = find(i), find(j)
-                if x != y:
-                    parent[max(x, y)] = min(x, y)
-    rng = np.random.default_rng(split_seed)
+    bits = np.stack([record["dhash"] for record in active]).astype(np.float32)
+    descriptors = np.stack([record["descriptor"] for record in active]).astype(np.float32)
+    candidates = []
+    for start in range(0, n, 1024):
+        hamming = bits[start:start + 1024] @ (1.0 - bits).T + (1.0 - bits[start:start + 1024]) @ bits.T
+        similarity = descriptors[start:start + 1024] @ descriptors.T
+        rows, cols = np.nonzero((hamming <= 6) | (similarity >= 0.92))
+        keep = rows + start < cols
+        if np.any(keep):
+            candidates.append(np.stack([rows[keep] + start, cols[keep], hamming[rows[keep], cols[keep]],
+                                        similarity[rows[keep], cols[keep]]], axis=1))
+    candidates = np.concatenate(candidates) if candidates else np.empty((0, 4), dtype=np.float32)
+    limit = max(2, int(math.ceil(0.15 * n)))
+    max_hamming, min_similarity = 6, 0.92
+    while True:
+        selected = candidates[(candidates[:, 2] <= max_hamming) | (candidates[:, 3] >= min_similarity)]
+        parent = list(range(n))
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+        for first, second in selected[:, :2].astype(np.int64):
+            a, b = find(int(first)), find(int(second))
+            if a != b:
+                parent[max(a, b)] = min(a, b)
+        labels = [find(i) for i in range(n)]
+        largest = max(np.bincount(labels))
+        if largest <= limit or (max_hamming <= 2 and min_similarity >= 0.99):
+            break
+        max_hamming = max(2, max_hamming - 1)
+        min_similarity = min(0.99, min_similarity + 0.01)
     groups = {}
     for idx, rec in enumerate(active):
-        groups.setdefault(find(idx), []).append(original_indices[idx])
-    # Stable grouped split approximating 60/15/25 while balancing normal/defect counts.
-    group_ids = list(groups)
-    rng.shuffle(group_ids)
-    group_ids.sort(key=lambda g: -len(groups[g]))
-    target = {"train": 0.60, "val": 0.15, "test": 0.25}
-    totals = np.array([sum(not active[i]["defective"] for i in range(n)), sum(active[i]["defective"] for i in range(n))], float)
-    bins = {k: [] for k in target}
-    counts = {k: np.zeros(2) for k in target}
-    for group in group_ids:
-        ids = groups[group]
-        v = np.array([sum(not records[i]["defective"] for i in ids), sum(records[i]["defective"] for i in ids)], float)
-        def cost(k):
-            return float((((counts[k] + v) / np.maximum(totals, 1) - target[k]) ** 2).sum())
-        chosen = min(target, key=cost)
-        bins[chosen].extend(ids)
-        counts[chosen] += v
-    return bins
+        groups.setdefault(labels[idx], []).append(original_indices[idx])
+    return groups
+
+
+def assign_group_splits(pool, records, group_of, shares, split_seed):
+    """Balance grouped splits jointly, rather than greedily filling one split at a time."""
+    by_group = {}
+    for idx in pool:
+        by_group.setdefault(group_of[idx], []).append(idx)
+    totals = np.array([sum(not records[i]["defective"] for i in pool),
+                       sum(bool(records[i]["defective"]) for i in pool)], dtype=float)
+    if len(by_group) < len(shares) or totals.min() < 1:
+        return None
+    parts = tuple(shares)
+    targets = {name: np.maximum(np.asarray(shares[name], dtype=float) * totals, 1e-9) for name in parts}
+    rng = np.random.default_rng(split_seed)
+    names = sorted(by_group)
+    rng.shuffle(names)
+    names.sort(key=lambda name: -len(by_group[name]))
+    best = None
+    for attempt in range(200):
+        order = list(names)
+        if attempt:
+            rng.shuffle(order)
+        filled = {name: np.zeros(2, dtype=float) for name in parts}
+        assignment = {}
+        for group in order:
+            members = by_group[group]
+            counts = np.array([sum(not records[i]["defective"] for i in members),
+                               sum(bool(records[i]["defective"]) for i in members)], dtype=float)
+            def cost(part):
+                after = filled[part] + counts
+                change = ((after - targets[part]) / totals) ** 2 - ((filled[part] - targets[part]) / totals) ** 2
+                return float(change.sum())
+            chosen = min(parts, key=cost)
+            assignment[group] = chosen
+            filled[chosen] += counts
+        valid = filled["train"][0] >= 2 and filled["train"][1] >= 1 and filled["val"].min() >= 1
+        if "test" in parts:
+            valid = valid and filled["test"].min() >= 1
+        error = sum(float(np.abs((filled[name] - targets[name]) / totals).sum()) for name in parts)
+        if valid and (best is None or error < best[0]):
+            best = (error, assignment)
+        if best is not None and attempt >= 20:
+            break
+    if best is None:
+        return None
+    return {name: [idx for group, members in by_group.items() if best[1][group] == name for idx in members]
+            for name in parts}
 
 
 def make_splits(root, records, split_seed):
@@ -259,46 +307,36 @@ def make_splits(root, records, split_seed):
             break
     if official and set(official["train"]) & set(official["test"]):
         official = {}
+    split = None
     if official:
-        test_group_ids = {group_of[i] for i in official["test"]}
         test = official["test"]
-        train_pool = [i for i in official["train"] if group_of[i] not in test_group_ids]
-        if len({records[i]["defective"] for i in test}) < 2:
-            official = {}
-    if not official:
-        bins = scene_groups(records, split_seed)
-        train_pool, val, test = bins["train"], bins["val"], bins["test"]
-    else:
-        # Split official training scenes into train/validation groups with class balance.
-        by_group = {}
-        for i in train_pool:
-            by_group.setdefault(group_of[i], []).append(i)
-        rng = np.random.default_rng(split_seed)
-        names = list(by_group)
-        rng.shuffle(names)
-        names.sort(key=lambda g: -len(by_group[g]))
-        target_defects = max(1, round(0.2 * sum(records[i]["defective"] for i in train_pool)))
-        val, train = [], []
-        for group in names:
-            ids = by_group[group]
-            if sum(records[i]["defective"] for i in val) < target_defects:
-                val.extend(ids)
-            else:
-                train.extend(ids)
-        train_pool = train
-    if official:
-        train, val = train_pool, val
-        split_source = "official train.txt/test.txt with grouped validation"
-    else:
-        train, split_source = train_pool, "visual scene groups, deterministic 60/15/25 split"
+        if len({records[i]["defective"] for i in test}) == 2:
+            test_groups = {group_of[i] for i in test}
+            train_pool = [i for i in official["train"] if group_of[i] not in test_groups]
+            split = assign_group_splits(train_pool, records, group_of,
+                                        {"train": (0.8, 0.8), "val": (0.2, 0.2)}, split_seed)
+            if split:
+                train, val = split["train"], split["val"]
+                split_source = "official train.txt/test.txt with scene-disjoint validation"
+    if split is None:
+        split = assign_group_splits(eligible, records, group_of,
+                                    {"train": (0.6, 0.6), "val": (0.15, 0.15), "test": (0.25, 0.25)}, split_seed)
+        if split is None:
+            class_groups = {label: len({group_of[i] for i in eligible if records[i]["defective"] == label})
+                            for label in (False, True)}
+            raise RuntimeError("Could not form non-empty scene-disjoint train/validation/test splits with both classes. "
+                               f"Eligible normal/defective frames: "
+                               f"{sum(not records[i]['defective'] for i in eligible)}/"
+                               f"{sum(records[i]['defective'] for i in eligible)}; groups by class: {class_groups}. "
+                               "The dataset may have too few independent scenes; check --classes or use official train/test lists.")
+        train, val, test = split["train"], split["val"], split["test"]
+        split_source = "visual scene groups, jointly balanced 60/15/25 split"
     if not train or not val or not test:
         raise RuntimeError(f"Empty split detected: train={len(train)} val={len(val)} test={len(test)}")
     group_sets = [{group_of[i] for i in part} for part in (train, val, test)]
-    if any(group_sets[a] & group_sets[b] for a, b in ((0, 1), (0, 2), (1, 2))):
-        # Official train/test may intentionally share visual groups; remove train/val conflicts to test.
-        test_groups = group_sets[2]
-        train = [i for i in train if group_of[i] not in test_groups]
-        val = [i for i in val if group_of[i] not in test_groups]
+    for first, second in ((0, 1), (0, 2), (1, 2)):
+        if group_sets[first] & group_sets[second]:
+            raise RuntimeError("Internal error: visual scene groups overlap between train, validation and test")
     return {"train": train, "val": val, "test": test, "source": split_source,
             "excluded_ir_outliers": sum(r["excluded"] for r in records),
             "normal_max_frac": 0.0, "scene_groups": len(set(group_of.values()))}
@@ -393,8 +431,16 @@ class SupervisedLateFusion(nn.Module):
 
 
 def find_checkpoint(weights_dir, seed):
-    roots = [Path(weights_dir), Path("ex_weights"), Path("experiment/ex_weights")]
+    weights_dir = Path(weights_dir)
+    script_dir = Path(__file__).resolve().parent
+    roots = [weights_dir, script_dir / weights_dir, script_dir.parent / weights_dir,
+             Path("ex_weights"), Path("experiment/ex_weights"), script_dir / "ex_weights"]
+    seen = set()
     for root in roots:
+        root = root.resolve()
+        if root in seen:
+            continue
+        seen.add(root)
         if root.is_dir():
             found = sorted(root.glob(f"*seed{seed}_*.pt"))
             if len(found) == 1:
@@ -632,7 +678,9 @@ def au_pro(score_maps, masks, limit=0.05):
     pro /= len(components)
     order = np.argsort(fpr)
     grid = np.linspace(0, limit, 301)
-    return float(np.trapz(np.interp(grid, fpr[order], pro[order]), grid) / limit)
+    curve = np.interp(grid, fpr[order], pro[order])
+    # Manual trapezoidal integration works with NumPy 1.x and 2.x.
+    return float(np.sum((curve[1:] + curve[:-1]) * np.diff(grid) * 0.5) / limit)
 
 
 def evaluate_maps(probability, masks, threshold):
@@ -759,10 +807,22 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
+def read_csv_rows(path):
+    with Path(path).open(newline="", encoding="utf-8-sig") as stream:
+        rows = list(csv.DictReader(stream))
+    for row in rows:
+        for key, value in list(row.items()):
+            if key == "method":
+                continue
+            row[key] = int(value) if key in ("seed", "n_seeds") else float(value)
+    return rows
+
+
 def plot_metrics(aggregate, out):
     methods = [r["method"] for r in aggregate]
     figures = [("pixel_auroc", "Pixel AUROC"), ("pixel_ap", "Pixel Average Precision"),
-               ("pixel_f1_max", "Pixel F1 at validation threshold"), ("au_pro_05", "AU-PRO (FPR ≤ 5%)")]
+               ("pixel_f1_at_val_threshold", "Pixel F1 at validation threshold"),
+               ("au_pro_05", "AU-PRO (FPR ≤ 5%)")]
     fig, axes = plt.subplots(2, 2, figsize=(11, 8), constrained_layout=True)
     for ax, (metric, title) in zip(axes.flat, figures):
         means = np.array([r[f"{metric}_mean"] for r in aggregate])
@@ -841,7 +901,9 @@ def write_report_pdf(out, aggregate, comparison_plot, seed_plot, example_plot, c
     def add_text(value, size=10, bold=False):
         pdf.set_font(family, "B" if bold and font_bold else "", size)
         safe = value if family == "Report" else value.encode("latin-1", "replace").decode("latin-1")
-        pdf.multi_cell(0, 5, safe)
+        # Fixed available width plus character wrapping handles long unbroken text
+        # (for example generated metric summaries) without FPDF horizontal-space errors.
+        pdf.multi_cell(w=190, h=5, text=safe, wrapmode="CHAR")
     pdf.add_page()
     add_text("CSALF: supervised late-fusion experiment", 17, True)
     add_text("RGB + IR segmentation | five trained seeds", 11)
@@ -880,17 +942,91 @@ def write_markdown(out, rows, aggregate, details, split, meta_by_seed, example_i
               "## Interpretation", "", conclusion,
               "", "## Validation-selected parameters", ""]
     for seed in SEEDS:
-        d = details[seed]
+        d = details.get(seed, details.get(str(seed)))
+        if not d:
+            continue
         lines.append(f"- **Seed {seed}:** calibration RGB `T={d['rgb_calibration']['temperature']:.4g}, b={d['rgb_calibration']['bias']:.4g}`; "
                      f"IR `T={d['ir_calibration']['temperature']:.4g}, b={d['ir_calibration']['bias']:.4g}`; "
                      f"L0 RGB weight `{d['L0']['rgb_weight']}`, L1 RGB weight `{d['L1']['rgb_weight']}`, "
                      f"L2 radius `{d['L2']['radius_px']}`, alignment `{d['L2']['lambda_align']}`, L3 `{json.dumps(d['L3'], ensure_ascii=False)}`.")
+    if not details:
+        lines.append("Parameter details are unavailable in the saved summary-only recovery run; the metrics and maps are the original completed results.")
     lines += ["", "## Checkpoint files", ""]
     for seed in SEEDS:
-        m = meta_by_seed[seed]
+        m = meta_by_seed.get(seed, meta_by_seed.get(str(seed)))
+        if not m:
+            continue
         lines.append(f"- Seed {seed}: `{m['checkpoint_name']}`, SHA-256 `{m['checkpoint_sha256']}`, {m['checkpoint_bytes']:,} bytes; encoder `{m['encoder']}`, IR norm `{m['ir_norm']}`.")
+    if not meta_by_seed:
+        lines.append("Checkpoint metadata was omitted while rebuilding reports from saved metrics and maps.")
     lines += ["", "## Limitations", "", "Metrics depend on the selected defect class IDs and dataset split. Five seeds provide limited precision for uncertainty estimates. Thermal intensities are model inputs and are not converted into physical temperature.", ""]
     (out / "report.md").write_text("\n".join(lines), encoding="utf-8")
+
+
+def write_report_zip(out):
+    """Package report deliverables while excluding large intermediate logits cache."""
+    import zipfile
+    archive = out / "CSALF_report.zip"
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as bundle:
+        for path in sorted(out.rglob("*")):
+            if not path.is_file() or path == archive or "cache" in path.relative_to(out).parts:
+                continue
+            bundle.write(path, path.relative_to(out))
+    return archive
+
+
+def report_conclusion(aggregate):
+    best = max(aggregate, key=lambda row: row["pixel_ap_mean"])
+    baseline = next(row for row in aggregate if row["method"] == "L0")
+    full = next(row for row in aggregate if row["method"] == "L3")
+    delta = full["pixel_ap_mean"] - baseline["pixel_ap_mean"]
+    return (f"{best['method']} had the highest mean pixel AP ({best['pixel_ap_mean']:.4f}). "
+            f"L3 scored {full['pixel_ap_mean']:.4f} versus L0 at {baseline['pixel_ap_mean']:.4f} "
+            f"(difference {delta:+.4f}). Interpret these results with the five-seed confidence intervals; "
+            "they describe this dataset split and do not establish generalization to other sites.")
+
+
+def finalize_reports(out, records, test_indices, test_ids, rows, aggregate, maps_by_method,
+                    details, split, meta_by_seed, run_info, split_payload):
+    comparison_plot = plot_metrics(aggregate, out)
+    seed_plot = plot_seed_metrics(rows, out)
+    example_plot, example_id = plot_examples(records, test_indices, maps_by_method, out)
+    conclusion = report_conclusion(aggregate)
+    write_markdown(out, rows, aggregate, details, split, meta_by_seed, example_id, conclusion, run_info)
+    write_report_pdf(out, aggregate, comparison_plot, seed_plot, example_plot, conclusion, run_info)
+    manifest = {"run": run_info, "checkpoints": meta_by_seed, "split": split_payload,
+                "per_seed": details, "metrics_summary": aggregate}
+    (out / "run_manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    archive = write_report_zip(out)
+    print("\nCompleted. Report artifacts:", flush=True)
+    for name in ("report.pdf", "report.md", "metrics_comparison.png", "per_seed_metrics.png",
+                 "qualitative_example.png", "metrics_by_seed.csv", "metrics_summary.csv", "run_manifest.json"):
+        print(f"  {out / name}", flush=True)
+    print(f"  {archive}", flush=True)
+
+
+def rebuild_reports_only(out, records, args):
+    required = ("metrics_by_seed.csv", "metrics_summary.csv", "test_maps_mean.npz", "split.json")
+    missing = [name for name in required if not (out / name).is_file()]
+    if missing:
+        raise FileNotFoundError(f"Cannot rebuild reports; missing saved artifacts: {missing}")
+    split_payload = json.loads((out / "split.json").read_text(encoding="utf-8"))
+    record_index = {record["id"]: i for i, record in enumerate(records)}
+    with np.load(out / "test_maps_mean.npz", allow_pickle=False) as saved:
+        test_ids = [str(value) for value in saved["test_ids"]]
+        maps_by_method = {name: saved[name].astype(np.float32) for name in ("L0", "L1", "L2", "L3")}
+    if any(sample_id not in record_index for sample_id in test_ids):
+        raise ValueError("Saved test map IDs do not match the current dataset; reports-only must use the same dataset")
+    test_indices = [record_index[sample_id] for sample_id in test_ids]
+    rows = read_csv_rows(out / "metrics_by_seed.csv")
+    aggregate = read_csv_rows(out / "metrics_summary.csv")
+    split = {"source": split_payload["source"], "train": split_payload["train"], "val": split_payload["val"],
+             "test": split_payload["test"], "excluded_ir_outliers": split_payload.get("excluded_ir_outliers", 0)}
+    run_info = {"generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"), "pairs": len(records),
+                "train_frames": len(split["train"]), "val_frames": len(split["val"]), "test_frames": len(split["test"]),
+                "split_source": split["source"], "classes": args.classes, "device": "saved results", "img_size": args.img_size}
+    finalize_reports(out, records, test_indices, test_ids, rows, aggregate, maps_by_method,
+                     {}, split, {}, run_info, split_payload)
 
 
 def main():
@@ -900,9 +1036,15 @@ def main():
     torch.manual_seed(args.split_seed)
     np.random.seed(args.split_seed)
     random.seed(args.split_seed)
-    out = Path(args.output_dir).resolve()
+    out = Path(args.output_dir).resolve() if args.output_dir else Path(__file__).resolve().parent / "csalf_outputs"
     out.mkdir(parents=True, exist_ok=True)
     cache_dir = out / "cache"
+    if args.reports_only:
+        root = obtain_dataset(args)
+        print(f"Rebuilding report from saved metrics/maps; dataset root: {root}", flush=True)
+        records = load_records(root, args, "minmax_frame")
+        rebuild_reports_only(out, records, args)
+        return
     meta_by_seed = {}
     checkpoint_paths = {seed: find_checkpoint(args.weights_dir, seed) for seed in SEEDS}
     for seed, path in checkpoint_paths.items():
@@ -947,34 +1089,14 @@ def main():
     write_csv(out / "metrics_summary.csv", aggregate)
     np.savez_compressed(out / "test_maps_mean.npz", **{m: np.mean(v, axis=0).astype(np.float16) for m, v in maps_by_method.items()},
                         test_ids=np.asarray([records[i]["id"] for i in split["test"]]))
-    comparison_plot = plot_metrics(aggregate, out)
-    seed_plot = plot_seed_metrics(all_rows, out)
     mean_maps = {m: np.mean(v, axis=0).astype(np.float32) for m, v in maps_by_method.items()}
-    example_plot, example_id = plot_examples(records, split["test"], mean_maps, out)
-    base = next(r for r in aggregate if r["method"] == "L0")
-    full = next(r for r in aggregate if r["method"] == "L3")
-    improvement = full["pixel_ap_mean"] - base["pixel_ap_mean"]
-    if improvement > 0:
-        conclusion = (f"L3 achieved the highest/greater pixel AP than L0 by {improvement:.4f} absolute "
-                     f"({100 * improvement:.2f} percentage points): {full['pixel_ap_mean']:.4f} versus {base['pixel_ap_mean']:.4f}. "
-                     "This is evidence on this split, not proof of generalization; inspect the seed intervals and qualitative map before drawing a broad conclusion.")
-    elif improvement < 0:
-        conclusion = (f"L3 pixel AP was lower than L0 by {abs(improvement):.4f} absolute "
-                     f"({full['pixel_ap_mean']:.4f} versus {base['pixel_ap_mean']:.4f}). Calibration/adaptive fusion did not improve the mean ranking metric on this split; compare L1/L2 and inspect the example maps.")
-    else:
-        conclusion = f"L3 and L0 have equal mean pixel AP ({full['pixel_ap_mean']:.4f}) on this split. Other metrics and seed-level variation determine whether the calibrated method is useful."
     run_info = {"generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"), "pairs": len(records),
                 "train_frames": len(split["train"]), "val_frames": len(split["val"]), "test_frames": len(split["test"]),
                 "split_source": split["source"], "classes": args.classes, "ir_norm": ir_norm,
                 "ir_bg_sigma": ir_bg_sigma, "device": str(DEVICE), "img_size": args.img_size}
-    write_markdown(out, all_rows, aggregate, details_by_seed, split, meta_by_seed, example_id, conclusion, run_info)
-    write_report_pdf(out, aggregate, comparison_plot, seed_plot, example_plot, conclusion, run_info)
-    manifest = {"run": run_info, "checkpoints": meta_by_seed, "split": split_payload, "per_seed": details_by_seed,
-                "metrics_summary": aggregate, "outputs": [p.name for p in sorted(out.iterdir()) if p.is_file()]}
-    (out / "run_manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
-    print("\nCompleted. Report artifacts:", flush=True)
-    for name in ("report.pdf", "report.md", "metrics_comparison.png", "per_seed_metrics.png", "qualitative_example.png", "metrics_by_seed.csv", "metrics_summary.csv", "run_manifest.json"):
-        print(f"  {out / name}", flush=True)
+    finalize_reports(out, records, split["test"], [records[i]["id"] for i in split["test"]],
+                     all_rows, aggregate, mean_maps, details_by_seed, split, meta_by_seed,
+                     run_info, split_payload)
 
 
 if __name__ == "__main__":
