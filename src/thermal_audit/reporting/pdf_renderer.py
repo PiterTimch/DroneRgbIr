@@ -83,10 +83,16 @@ class PdfRenderer:
         else:
             family = "Helvetica"
 
+        def write_full(text: str, height: float, **kwargs):
+            # A full-width multi_cell with new_x=RIGHT leaves x at the right
+            # margin. Reset both coordinates for the next paragraph.
+            pdf.set_x(pdf.l_margin)
+            pdf.multi_cell(0, height, text, new_x="LMARGIN", new_y="NEXT", **kwargs)
+
         pdf.add_page()
         pdf.set_text_color(30, 39, 48)
         pdf.set_font(family, "B", 15)
-        pdf.multi_cell(0, 8, "ЗВІТ ЗА РЕЗУЛЬТАТАМИ\nТЕРМОВІЗІЙНОГО ТА ВІЗУАЛЬНОГО ОБСТЕЖЕННЯ (RGB + IR)", align="C")
+        write_full("ЗВІТ ЗА РЕЗУЛЬТАТАМИ\nТЕРМОВІЗІЙНОГО ТА ВІЗУАЛЬНОГО ОБСТЕЖЕННЯ (RGB + IR)", 8, align="C")
         pdf.ln(4)
         pdf.set_font(family, "B", 10)
         pdf.cell(0, 6, f"Ідентифікатор зразка: {result.sample_id}", ln=1)
@@ -96,16 +102,16 @@ class PdfRenderer:
         pdf.cell(0, 5, f"Категорія технічного стану: {result.quant_metrics.condition_category}", ln=1)
         pdf.ln(4)
         pdf.set_font(family, "", 9)
-        pdf.multi_cell(0, 5, "Метою аналізу є виявлення локальних відхилень на наданій парі RGB та IR зображень. Звіт містить результати автоматизованого аналізу; він не замінює натурне обстеження та інструментальні вимірювання.")
+        write_full("Метою аналізу є виявлення локальних відхилень на наданій парі RGB та IR зображень. Звіт містить результати автоматизованого аналізу; він не замінює натурне обстеження та інструментальні вимірювання.", 5)
         pdf.ln(3)
         pdf.set_font(family, "B", 10)
         pdf.cell(0, 6, "Матеріали обстеження", ln=1)
         pdf.set_font(family, "", 8)
-        pdf.multi_cell(0, 4.5, "Вихідні кадри та карти виявлених зон. IR-показники сервісу нормовані й не відображають температуру в °C.")
+        write_full("Вихідні кадри та карти виявлених зон. IR-показники сервісу нормовані й не відображають температуру в °C.", 4.5)
         pdf.image(BytesIO(result.panel_png_bytes), x=pdf.l_margin, w=pdf.w - pdf.l_margin - pdf.r_margin)
         pdf.ln(3)
         pdf.set_font(family, "", 8)
-        pdf.multi_cell(0, 4.5, f"Аналітика звіту: {model_used}")
+        write_full(f"Аналітика звіту: {model_used}", 4.5)
 
         # Render the model/fallback analysis as a formal report body.
         lines = markdown.splitlines()
@@ -121,7 +127,7 @@ class PdfRenderer:
             for row_index, row in enumerate(table_rows):
                 if len(row) != 3:
                     pdf.set_font(family, "", 8)
-                    pdf.multi_cell(0, 4.5, " | ".join(row))
+                    write_full(" | ".join(row), 4.5)
                     continue
                 style = "B" if row_index == 0 else ""
                 pdf.set_font(family, style, 8)
@@ -160,24 +166,24 @@ class PdfRenderer:
             if line.startswith(">"):
                 pdf.set_font(family, "", 8)
                 pdf.set_text_color(90, 98, 105)
-                pdf.multi_cell(0, 4.5, _plain(line.lstrip("> ")))
+                write_full(_plain(line.lstrip("> ")), 4.5)
                 pdf.set_text_color(30, 39, 48)
                 continue
             if line.startswith("## "):
                 pdf.ln(3)
                 pdf.set_font(family, "B", 11)
                 pdf.set_text_color(34, 63, 83)
-                pdf.multi_cell(0, 6, _plain(line[3:]))
+                write_full(_plain(line[3:]), 6)
                 pdf.set_text_color(30, 39, 48)
                 continue
             if line.startswith("**") and line.endswith("**"):
                 pdf.set_font(family, "B", 9)
-                pdf.multi_cell(0, 5, _plain(line))
+                write_full(_plain(line), 5)
                 continue
             pdf.set_font(family, "", 9)
             line = re.sub(r"^[-*]\s+", "•  ", line)
             line = re.sub(r"^\d+\.\s+", "•  ", line)
-            pdf.multi_cell(0, 5, _plain(line))
+            write_full(_plain(line), 5)
         flush_table()
 
         if pdf.get_y() > pdf.page_break_trigger - 30:

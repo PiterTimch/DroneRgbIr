@@ -29,11 +29,13 @@ def _models(provider: str, base_url: str, key: str, model_env: str) -> list[str]
     try:
         request=Request(base_url.rstrip("/")+"/models",headers={"Authorization":f"Bearer {key}"})
         with urlopen(request,timeout=10) as response: data=json.loads(response.read().decode("utf-8"))
-        ids=[str(item.get("id","")) for item in data.get("data",[]) if isinstance(item,dict)]
+        ids=[str(item.get("id","")).removeprefix("models/") for item in data.get("data",[]) if isinstance(item,dict)]
         ids=[m for m in ids if m and not any(word in m.lower() for word in _NON_TEXT)]
         if provider=="openrouter": ids=[m for m in ids if m.endswith(":free")]
-        preference=("70b","120b","versatile","llama","qwen") if provider=="groq" else ("flash","pro") if provider=="gemini" else ("deepseek","llama","qwen")
+        preference=("120b","70b","versatile","llama","qwen") if provider=="groq" else ("3.5-flash-lite","3.5-flash","flash","pro") if provider=="gemini" else ("deepseek","llama","qwen")
         selected=sorted(ids,key=lambda m:("preview" in m.lower() or "exp" in m.lower(),next((i for i,p in enumerate(preference) if p in m.lower()),len(preference)),m))[:3]
+        if provider == "gemini":
+            selected = ["gemini-3.5-flash-lite"] + [m for m in selected if m != "gemini-3.5-flash-lite"]
         if provider == "openrouter" and not selected:
             selected=["deepseek/deepseek-r1:free","qwen/qwen3-235b-a22b:free","mistralai/mistral-small-3.2-24b-instruct:free"]
         logger.info("LLM %s: знайдено моделей=%d; до перевірки: %s", provider, len(ids), ", ".join(selected) or "немає")
@@ -42,6 +44,10 @@ def _models(provider: str, base_url: str, key: str, model_env: str) -> list[str]
         logger.warning("LLM %s: не вдалося отримати /models: %s", provider, exc)
         if provider == "openrouter":
             return ["deepseek/deepseek-r1:free","qwen/qwen3-235b-a22b:free","mistralai/mistral-small-3.2-24b-instruct:free"]
+        if provider == "gemini":
+            return ["gemini-3.5-flash-lite","gemini-3.5-flash"]
+        if provider == "groq":
+            return ["openai/gpt-oss-120b","openai/gpt-oss-20b"]
         return []
 
 
