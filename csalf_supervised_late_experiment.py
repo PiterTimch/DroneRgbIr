@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import hashlib
 import importlib.util
+import importlib.metadata
 import json
 import math
 import os
@@ -27,10 +29,18 @@ from pathlib import Path
 
 def ensure_dependencies():
     packages = {"numpy": "numpy", "scipy": "scipy", "PIL": "pillow", "matplotlib": "matplotlib",
-                "torch": "torch", "torchvision": "torchvision", "gdown": "gdown", "fpdf": "fpdf2", "sklearn": "scikit-learn"}
+                "torch": "torch", "torchvision": "torchvision", "gdown": "gdown", "sklearn": "scikit-learn"}
     missing = [package for module, package in packages.items() if importlib.util.find_spec(module) is None]
+    try:
+        importlib.metadata.version("fpdf2")
+    except importlib.metadata.PackageNotFoundError:
+        pass
     if missing:
         subprocess.check_call([sys.executable, "-m", "pip", "install", *missing])
+    try:
+        importlib.metadata.version("fpdf2")
+    except importlib.metadata.PackageNotFoundError:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "--upgrade", "fpdf2"])
 
 
 ensure_dependencies()
@@ -138,7 +148,10 @@ def read_label(path, size):
     with Image.open(path) as image:
         if image.mode not in ("P", "L", "1", "I", "I;16"):
             raise ValueError(f"{path.name}: labels must be indexed/grayscale, found mode {image.mode}")
-        return np.asarray(image.resize(size, Image.Resampling.NEAREST), dtype=np.uint8)
+        values = np.asarray(image.resize(size, Image.Resampling.NEAREST))
+    if int(values.min()) < 0 or int(values.max()) > 255:
+        raise ValueError(f"{path.name}: class IDs outside the supported 0..255 range")
+    return values.astype(np.uint8)
 
 
 def index_folder(folder):
@@ -189,7 +202,7 @@ def scene_groups(records, split_seed):
             x = parent[x]
         return x
     for i in range(n):
-            a = active[i]
+        a = active[i]
         for j in range(i):
             b = active[j]
             ham = int(np.count_nonzero(a["dhash"] != b["dhash"]))
@@ -413,6 +426,27 @@ def load_checkpoint(path):
     return model, meta
 
 
+def inspect_checkpoint(path):
+    """Read compact run metadata first, without keeping five networks in GPU RAM."""
+    try:
+        checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    except TypeError:
+        checkpoint = torch.load(path, map_location="cpu")
+    config = checkpoint.get("hyperparameters", checkpoint.get("config", {}))
+    if not isinstance(checkpoint.get("state_dict", checkpoint.get("model_state_dict")), dict):
+        raise ValueError(f"{path.name} has no state_dict")
+    encoder = str(config.get("supervised_encoder", "resnet34"))
+    if encoder not in ("resnet18", "resnet34"):
+        raise ValueError(f"Unsupported encoder {encoder} in {path.name}")
+    meta = {"encoder": encoder, "ir_norm": config.get("ir_norm", "minmax_frame"),
+            "ir_bg_sigma": float(config.get("ir_bg_sigma", 15.0)),
+            "img_size": int(config.get("img_size", 256)),
+            "checkpoint_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "checkpoint_bytes": path.stat().st_size, "checkpoint_name": path.name}
+    del checkpoint
+    return meta
+
+
 @torch.inference_mode()
 def infer_logits(model, records, indices, args):
     loader = DataLoader(PairDataset(records, indices), batch_size=args.batch_size, shuffle=False,
@@ -453,11 +487,10 @@ def fit_temperature_bias(logits, masks, seed):
     z = np.asarray(logits, np.float32).ravel()
     y = np.asarray(masks, np.uint8).ravel()
     rng = np.random.default_rng(seed)
-    pos, neg = np.flatnonzero(y), np.flatnonzero(y == 0)
-    per_class = min(300_000, max(1, len(pos)), max(1, len(neg)))
-    if not len(pos) or not len(neg):
+    if not y.any() or y.all():
         raise RuntimeError("Validation split needs both foreground and background pixels to fit calibration")
-    chosen = np.r_[rng.choice(pos, per_class, replace=False), rng.choice(neg, per_class, replace=False)]
+    # Uniform sampling preserves the validation class prevalence for NLL calibration.
+    chosen = rng.choice(len(y), min(500_000, len(y)), replace=False)
     z, y = z[chosen].astype(np.float64), y[chosen].astype(np.float64)
     def objective(params):
         temp = np.exp(params[0])
@@ -472,6 +505,13 @@ def calibrate(logits, params):
     return stable_sigmoid((np.asarray(logits, np.float32) + params["bias"]) / params["temperature"]).astype(np.float32)
 
 
+def smooth_probability(maps, sigma=1.0):
+    """Apply the document's final spatial smoothing independently per frame."""
+    if sigma <= 0:
+        return np.asarray(maps, np.float32)
+    return ndimage.gaussian_filter(np.asarray(maps, np.float32), sigma=(0, sigma, sigma), mode="reflect")
+
+
 def average_precision(y, score):
     y = np.asarray(y).ravel().astype(bool)
     score = np.asarray(score).ravel()
@@ -482,8 +522,8 @@ def average_precision(y, score):
 
 def choose_fusion_weight(first, second, masks, candidates=(0.25, 0.5, 0.75)):
     y = np.asarray(masks).ravel()
-    first, second = np.asarray(first).ravel(), np.asarray(second).ravel()
-    rows = [(average_precision(y, w * first + (1 - w) * second), w) for w in candidates]
+    first, second = np.asarray(first), np.asarray(second)
+    rows = [(average_precision(y, smooth_probability(w * first + (1 - w) * second)), w) for w in candidates]
     return max(rows, key=lambda row: (-np.inf if not np.isfinite(row[0]) else row[0]))[1]
 
 
@@ -528,13 +568,9 @@ def choose_threshold(probability, masks):
     # scanning the entire validation raster for hundreds of candidates.
     rng = np.random.default_rng(314159)
     positive, negative = np.flatnonzero(y_all), np.flatnonzero(~y_all)
-    count = min(250_000, len(positive), len(negative))
-    if count:
-        selected = np.r_[rng.choice(positive, count, replace=False), rng.choice(negative, count, replace=False)]
-        y, p = y_all[selected], p_all[selected]
-    else:
-        y, p = y_all, p_all
-    candidates = np.unique(np.quantile(p, np.linspace(0, 1, 128)))
+    selected = rng.choice(len(y_all), min(250_000, len(y_all)), replace=False)
+    y, p = y_all[selected], p_all[selected]
+    candidates = np.unique(np.quantile(p, np.linspace(0, 1, 64)))
     best = (float("-inf"), 0.5)
     for threshold in candidates:
         predicted = p >= threshold
@@ -568,7 +604,7 @@ def score_csalf_params(rgb_val, ir_val, grad_val, masks_val, seed):
     best_score, best = -np.inf, None
     y = masks_s.ravel()
     for params in candidates:
-        pred = csalf(rgb_s, ir_s, grad_s, params)
+        pred = smooth_probability(csalf(rgb_s, ir_s, grad_s, params))
         value = average_precision(y, pred)
         if np.isfinite(value) and value > best_score:
             best_score, best = value, params
@@ -645,16 +681,16 @@ def tune_seed(seed, logits_rgb, logits_ir, indices, records, split, out):
 
     # L0: global raw-logit late-fusion weights from the paper's fixed candidate set.
     w0 = choose_fusion_weight(rgb_v_raw, ir_v_raw, masks_val)
-    p0_v = stable_sigmoid(w0 * rgb_v_raw + (1 - w0) * ir_v_raw).astype(np.float32)
-    p0_t = stable_sigmoid(w0 * rgb_t_raw + (1 - w0) * ir_t_raw).astype(np.float32)
+    p0_v = stable_sigmoid(smooth_probability(w0 * rgb_v_raw + (1 - w0) * ir_v_raw))
+    p0_t = stable_sigmoid(smooth_probability(w0 * rgb_t_raw + (1 - w0) * ir_t_raw))
     thresholds["L0"] = choose_threshold(p0_v, masks_val)
     predictions["L0"] = p0_t
     details["L0"] = {"rgb_weight": w0}
 
     # L1: independently calibrated probability maps, then globally averaged.
     w1 = choose_fusion_weight(rgb_v, ir_v, masks_val)
-    p1_v = w1 * rgb_v + (1 - w1) * ir_v
-    p1_t = w1 * rgb_t + (1 - w1) * ir_t
+    p1_v = smooth_probability(w1 * rgb_v + (1 - w1) * ir_v)
+    p1_t = smooth_probability(w1 * rgb_t + (1 - w1) * ir_t)
     thresholds["L1"] = choose_threshold(p1_v, masks_val)
     predictions["L1"] = p1_t.astype(np.float32)
     details["L1"] = {"rgb_weight": w1}
@@ -664,15 +700,15 @@ def tune_seed(seed, logits_rgb, logits_ir, indices, records, split, out):
     for radius in (1, 2):
         support = local_envelope(ir_v, radius)
         for alignment in (0.5, 1.0):
-            fused = w1 * rgb_v + (1 - w1) * ((1 - alignment) * ir_v + alignment * support)
+            fused = smooth_probability(w1 * rgb_v + (1 - w1) * ((1 - alignment) * ir_v + alignment * support))
             score = average_precision(masks_val, fused)
             if score > best_l2[0]:
                 best_l2 = (score, radius, alignment)
     _, radius, alignment = best_l2
     ir_v_align = (1 - alignment) * ir_v + alignment * local_envelope(ir_v, radius)
     ir_t_align = (1 - alignment) * ir_t + alignment * local_envelope(ir_t, radius)
-    p2_v = w1 * rgb_v + (1 - w1) * ir_v_align
-    p2_t = w1 * rgb_t + (1 - w1) * ir_t_align
+    p2_v = smooth_probability(w1 * rgb_v + (1 - w1) * ir_v_align)
+    p2_t = smooth_probability(w1 * rgb_t + (1 - w1) * ir_t_align)
     thresholds["L2"] = choose_threshold(p2_v, masks_val)
     predictions["L2"] = p2_t.astype(np.float32)
     details["L2"] = {"rgb_weight": w1, "radius_px": radius, "lambda_align": alignment, "validation_pixel_ap": float(best_l2[0])}
@@ -680,8 +716,8 @@ def tune_seed(seed, logits_rgb, logits_ir, indices, records, split, out):
     # L3: confidence-adaptive spatial fusion; search only validation pixels.
     grad_v, grad_t = ir_gradient(records, val_ids), ir_gradient(records, test_ids)
     params, search_ap, candidate_count = score_csalf_params(rgb_v, ir_v, grad_v, masks_val, seed)
-    p3_v = csalf(rgb_v, ir_v, grad_v, params)
-    p3_t = csalf(rgb_t, ir_t, grad_t, params)
+    p3_v = smooth_probability(csalf(rgb_v, ir_v, grad_v, params))
+    p3_t = smooth_probability(csalf(rgb_t, ir_t, grad_t, params))
     thresholds["L3"] = choose_threshold(p3_v, masks_val)
     predictions["L3"] = p3_t
     details["L3"] = {**params, "validation_search_pixel_ap_downsampled": search_ap, "candidates_tested": candidate_count}
@@ -867,14 +903,12 @@ def main():
     out = Path(args.output_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     cache_dir = out / "cache"
-    models, meta_by_seed = {}, {}
+    meta_by_seed = {}
     checkpoint_paths = {seed: find_checkpoint(args.weights_dir, seed) for seed in SEEDS}
     for seed, path in checkpoint_paths.items():
-        model, meta = load_checkpoint(path)
+        meta = inspect_checkpoint(path)
         if meta["img_size"] != args.img_size:
             raise ValueError(f"Seed {seed} expects image size {meta['img_size']}, received {args.img_size}")
-        models[seed] = model
-        meta["checkpoint_name"] = path.name
         meta_by_seed[seed] = meta
         print(f"Checkpoint seed {seed}: {path} ({meta['checkpoint_bytes']:,} bytes, SHA {meta['checkpoint_sha256'][:12]}…)", flush=True)
     preprocessing = {(m["ir_norm"], m["ir_bg_sigma"]) for m in meta_by_seed.values()}
@@ -892,7 +926,14 @@ def main():
     all_rows, details_by_seed, maps_by_method = [], {}, {m: [] for m in ("L0", "L1", "L2", "L3")}
     for seed in SEEDS:
         print(f"\nSeed {seed}: inference, validation tuning, final test metrics", flush=True)
-        rgb_logits, ir_logits = cache_logits(seed, models[seed], meta_by_seed[seed], records, args, cache_dir, args.resume)
+        model, actual_meta = load_checkpoint(checkpoint_paths[seed])
+        if actual_meta["checkpoint_sha256"] != meta_by_seed[seed]["checkpoint_sha256"]:
+            raise RuntimeError(f"Checkpoint changed while preparing seed {seed}")
+        rgb_logits, ir_logits = cache_logits(seed, model, meta_by_seed[seed], records, args, cache_dir, args.resume)
+        del model
+        gc.collect()
+        if DEVICE.type == "cuda":
+            torch.cuda.empty_cache()
         metrics, predictions, details = tune_seed(seed, rgb_logits, ir_logits, split["test"], records, split, out)
         all_rows.extend(metrics[m] for m in ("L0", "L1", "L2", "L3"))
         details_by_seed[seed] = details
