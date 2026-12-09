@@ -423,3 +423,142 @@ def infer_logits(model, records, indices, args):
         output_ir.append(z_ir.astype(np.float16))
     return np.concatenate(output_rgb), np.concatenate(output_ir)
 
+
+def cache_logits(seed, model, meta, records, args, cache_dir, resume):
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    path = cache_dir / f"seed{seed}_branch_logits.npz"
+    ids_hash = hashlib.sha256("\n".join(r["id"] for r in records).encode()).hexdigest()
+    if resume and path.is_file():
+        saved = np.load(path, allow_pickle=False)
+        if str(saved["ids_hash"].item()) == ids_hash and str(saved["checkpoint_hash"].item()) == meta["checkpoint_sha256"]:
+            print(f"  using cached logits {path.name}", flush=True)
+            return saved["rgb"], saved["ir"]
+    print(f"  inferring seed {seed} on {DEVICE}", flush=True)
+    indices = list(range(len(records)))
+    rgb, ir = infer_logits(model, records, indices, args)
+    np.savez_compressed(path, rgb=rgb, ir=ir, ids_hash=ids_hash, checkpoint_hash=meta["checkpoint_sha256"])
+    return rgb, ir
+
+
+def stable_sigmoid(values):
+    return 1.0 / (1.0 + np.exp(-np.clip(values, -40.0, 40.0)))
+
+
+def fit_temperature_bias(logits, masks, seed):
+    """Fit Platt temperature and bias on validation pixels only."""
+    z = np.asarray(logits, np.float32).ravel()
+    y = np.asarray(masks, np.uint8).ravel()
+    rng = np.random.default_rng(seed)
+    pos, neg = np.flatnonzero(y), np.flatnonzero(y == 0)
+    per_class = min(300_000, max(1, len(pos)), max(1, len(neg)))
+    if not len(pos) or not len(neg):
+        raise RuntimeError("Validation split needs both foreground and background pixels to fit calibration")
+    chosen = np.r_[rng.choice(pos, per_class, replace=False), rng.choice(neg, per_class, replace=False)]
+    z, y = z[chosen].astype(np.float64), y[chosen].astype(np.float64)
+    def objective(params):
+        temp = np.exp(params[0])
+        q = (z + params[1]) / temp
+        return float(np.mean(np.logaddexp(0.0, q) - y * q))
+    result = optimize.minimize(objective, [0.0, 0.0], method="L-BFGS-B", bounds=[(-4, 4), (-40, 40)])
+    return {"temperature": float(np.exp(result.x[0])), "bias": float(result.x[1]),
+            "val_nll": float(result.fun), "optimizer_success": bool(result.success), "pixels_fit": int(len(y))}
+
+
+def calibrate(logits, params):
+    return stable_sigmoid((np.asarray(logits, np.float32) + params["bias"]) / params["temperature"]).astype(np.float32)
+
+
+def average_precision(y, score):
+    y = np.asarray(y).ravel().astype(bool)
+    score = np.asarray(score).ravel()
+    if not y.any() or y.all():
+        return float("nan")
+    return float(average_precision_score(y, score))
+
+
+def choose_fusion_weight(first, second, masks, candidates=(0.25, 0.5, 0.75)):
+    y = np.asarray(masks).ravel()
+    first, second = np.asarray(first).ravel(), np.asarray(second).ravel()
+    rows = [(average_precision(y, w * first + (1 - w) * second), w) for w in candidates]
+    return max(rows, key=lambda row: (-np.inf if not np.isfinite(row[0]) else row[0]))[1]
+
+
+def local_envelope(probability, radius):
+    x = torch.from_numpy(np.ascontiguousarray(probability, dtype=np.float32)).unsqueeze(1)
+    return F.max_pool2d(x, kernel_size=2 * radius + 1, stride=1, padding=radius).squeeze(1).numpy()
+
+
+def ir_gradient(records, indices):
+    images = np.stack([records[i]["ir_raw"] for i in indices]).astype(np.float32)
+    gy = ndimage.sobel(images, axis=1)
+    gx = ndimage.sobel(images, axis=2)
+    magnitude = np.hypot(gx, gy)
+    scale = np.percentile(magnitude, 95, axis=(1, 2), keepdims=True)
+    return np.clip(magnitude / (scale + 1e-8), 0, 1).astype(np.float32)
+
+
+def normalized_entropy(probability):
+    p = np.clip(probability, 1e-6, 1 - 1e-6)
+    return -(p * np.log(p) + (1 - p) * np.log(1 - p)) / np.log(2.0)
+
+
+def csalf(rgb_prob, ir_prob, gradient, params):
+    support = local_envelope(ir_prob, params["radius"])
+    aligned = (1 - params["lambda_align"]) * ir_prob + params["lambda_align"] * support
+    phi = params["phi_min"] + (1 - params["phi_min"]) * gradient
+    conf_rgb = np.clip(1 - normalized_entropy(rgb_prob), 0, 1) ** params["gamma"]
+    conf_ir = np.clip(1 - normalized_entropy(ir_prob), 0, 1) ** params["gamma"]
+    score_rgb = params["pi_rgb"] * conf_rgb
+    score_ir = (1 - params["pi_rgb"]) * conf_ir * phi
+    denom = score_rgb + score_ir + 1e-8
+    weight_rgb = score_rgb / denom
+    linear = weight_rgb * rgb_prob + (1 - weight_rgb) * aligned
+    noisy_or = 1 - (1 - rgb_prob) ** params["eta_rgb"] * (1 - aligned) ** (params["eta_ir"] * phi)
+    return ((1 - params["lambda_or"]) * linear + params["lambda_or"] * noisy_or).astype(np.float32)
+
+
+def choose_threshold(probability, masks):
+    y = np.asarray(masks).ravel().astype(bool)
+    p = np.asarray(probability).ravel()
+    candidates = np.unique(np.quantile(p, np.linspace(0, 1, 256)))
+    best = (float("-inf"), 0.5)
+    for threshold in candidates:
+        predicted = p >= threshold
+        tp = int(np.count_nonzero(predicted & y))
+        fp = int(np.count_nonzero(predicted & ~y))
+        fn = int(np.count_nonzero(~predicted & y))
+        f1 = 2 * tp / max(1, 2 * tp + fp + fn)
+        if f1 > best[0]:
+            best = (f1, float(threshold))
+    return best[1]
+
+
+def score_csalf_params(rgb_val, ir_val, grad_val, masks_val, seed):
+    """Validation-only, deterministic compact grid over the paper's adaptive terms."""
+    rng = np.random.default_rng(seed)
+    candidates = []
+    for radius in (1, 2):
+        for lambda_align in (0.5, 1.0):
+            for phi_min in (0.2, 0.3, 0.5):
+                for gamma in (0.5, 1.0):
+                    for pi_rgb in (0.5, 0.65, 0.75):
+                        for lambda_or in (0.0, 0.25, 0.5):
+                            for eta_ir in (0.7, 1.0):
+                                candidates.append({"radius": radius, "lambda_align": lambda_align, "phi_min": phi_min,
+                                                   "gamma": gamma, "pi_rgb": pi_rgb, "lambda_or": lambda_or,
+                                                   "eta_rgb": 1.0, "eta_ir": eta_ir})
+    if len(candidates) > 48:
+        candidates = [candidates[i] for i in sorted(rng.choice(len(candidates), 48, replace=False))]
+    # Downsample spatially for parameter selection; final validation threshold uses full resolution.
+    rgb_s, ir_s, grad_s, masks_s = (x[:, ::2, ::2] for x in (rgb_val, ir_val, grad_val, masks_val))
+    best_score, best = -np.inf, None
+    y = masks_s.ravel()
+    for params in candidates:
+        pred = csalf(rgb_s, ir_s, grad_s, params)
+        value = average_precision(y, pred)
+        if np.isfinite(value) and value > best_score:
+            best_score, best = value, params
+    if best is None:
+        raise RuntimeError("CSALF validation parameter search produced no finite metric")
+    return dict(best), float(best_score), len(candidates)
+
