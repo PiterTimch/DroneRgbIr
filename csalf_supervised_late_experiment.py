@@ -216,3 +216,210 @@ def scene_groups(records, split_seed):
         counts[chosen] += v
     return bins
 
+
+def make_splits(root, records, split_seed):
+    eligible = [i for i, r in enumerate(records) if not r["excluded"]]
+    if len({records[i]["defective"] for i in eligible}) < 2:
+        raise RuntimeError("After IR outlier exclusion the dataset needs both normal and defective samples")
+    groups = scene_groups(records, split_seed)
+    group_of = {}
+    for name, indices in groups.items():
+        for idx in indices:
+            group_of[idx] = name
+    official = {}
+    known = {records[i]["id"]: i for i in eligible}
+    for name in ("train", "test"):
+        path = root / f"{name}.txt"
+        if not path.is_file():
+            official = {}
+            break
+        ids = set()
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            ids.update(Path(token).stem for token in re.split(r"[\s,;]+", line.strip()) if token)
+        official[name] = [known[s] for s in ids if s in known]
+        if not official[name]:
+            official = {}
+            break
+    if official and set(official["train"]) & set(official["test"]):
+        official = {}
+    if official:
+        test_group_ids = {group_of[i] for i in official["test"]}
+        test = official["test"]
+        train_pool = [i for i in official["train"] if group_of[i] not in test_group_ids]
+        if len({records[i]["defective"] for i in test}) < 2:
+            official = {}
+    if not official:
+        bins = scene_groups(records, split_seed)
+        train_pool, val, test = bins["train"], bins["val"], bins["test"]
+    else:
+        # Split official training scenes into train/validation groups with class balance.
+        by_group = {}
+        for i in train_pool:
+            by_group.setdefault(group_of[i], []).append(i)
+        rng = np.random.default_rng(split_seed)
+        names = list(by_group)
+        rng.shuffle(names)
+        names.sort(key=lambda g: -len(by_group[g]))
+        target_defects = max(1, round(0.2 * sum(records[i]["defective"] for i in train_pool)))
+        val, train = [], []
+        for group in names:
+            ids = by_group[group]
+            if sum(records[i]["defective"] for i in val) < target_defects:
+                val.extend(ids)
+            else:
+                train.extend(ids)
+        train_pool = train
+    if official:
+        train, val = train_pool, val
+        split_source = "official train.txt/test.txt with grouped validation"
+    else:
+        train, split_source = train_pool, "visual scene groups, deterministic 60/15/25 split"
+    if not train or not val or not test:
+        raise RuntimeError(f"Empty split detected: train={len(train)} val={len(val)} test={len(test)}")
+    group_sets = [{group_of[i] for i in part} for part in (train, val, test)]
+    if any(group_sets[a] & group_sets[b] for a, b in ((0, 1), (0, 2), (1, 2))):
+        # Official train/test may intentionally share visual groups; remove train/val conflicts to test.
+        test_groups = group_sets[2]
+        train = [i for i in train if group_of[i] not in test_groups]
+        val = [i for i in val if group_of[i] not in test_groups]
+    return {"train": train, "val": val, "test": test, "source": split_source,
+            "excluded_ir_outliers": sum(r["excluded"] for r in records),
+            "normal_max_frac": 0.0, "scene_groups": len(set(group_of.values()))}
+
+
+class PairDataset(Dataset):
+    def __init__(self, records, indices):
+        self.records = records
+        self.indices = list(indices)
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, index):
+        rec = self.records[self.indices[index]]
+        rgb = (rec["rgb"].astype(np.float32) / 255.0 - MEAN) / STD
+        return {"index": self.indices[index], "rgb": torch.from_numpy(rgb.transpose(2, 0, 1).copy()),
+                "ir": torch.from_numpy(rec["ir"].copy()).unsqueeze(0), "mask": torch.from_numpy(rec["mask"].copy())}
+
+
+SEG_WIDTHS = (16, 64, 64, 128, 256, 512)
+
+
+class SegEncoder(nn.Module):
+    def __init__(self, name, channels):
+        super().__init__()
+        from torchvision import models
+        net = models.get_model(name, weights=None)
+        self.expand = channels == 1
+        self.full = nn.Sequential(nn.Conv2d(channels, 16, 3, 1, 1, bias=False), nn.BatchNorm2d(16), nn.ReLU(inplace=True))
+        self.stem = nn.Sequential(net.conv1, net.bn1, net.relu)
+        self.pool = net.maxpool
+        self.layers = nn.ModuleList([net.layer1, net.layer2, net.layer3, net.layer4])
+
+    def forward(self, x):
+        full = self.full(x)
+        if self.expand:
+            x = x.repeat(1, 3, 1, 1)
+        first = self.stem(x)
+        features = [full, first]
+        x = self.pool(first)
+        for layer in self.layers:
+            x = layer(x)
+            features.append(x)
+        return features
+
+
+class DecoderBlock(nn.Module):
+    def __init__(self, in_ch, skip_ch, out_ch):
+        super().__init__()
+        self.block = nn.Sequential(nn.Conv2d(in_ch + skip_ch, out_ch, 3, 1, 1, bias=False), nn.BatchNorm2d(out_ch), nn.ReLU(inplace=True),
+                                   nn.Conv2d(out_ch, out_ch, 3, 1, 1, bias=False), nn.BatchNorm2d(out_ch), nn.ReLU(inplace=True))
+
+    def forward(self, x, skip):
+        x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
+        return self.block(torch.cat([x, skip], dim=1))
+
+
+class SegmentationNet(nn.Module):
+    def __init__(self, name, channels):
+        super().__init__()
+        self.branch_channels = list(channels)
+        self.encoders = nn.ModuleList([SegEncoder(name, c) for c in channels])
+        count = len(channels)
+        self.mixers = nn.ModuleList([nn.Conv2d(w * count, w, 1) for w in SEG_WIDTHS]) if count > 1 else None
+        ins, skips, outs = (512, 256, 128, 64, 32), (256, 128, 64, 64, 16), (256, 128, 64, 32, 16)
+        self.decoders = nn.ModuleList([DecoderBlock(a, b, c) for a, b, c in zip(ins, skips, outs)])
+        self.head = nn.Conv2d(16, 1, 1)
+
+    def forward(self, x):
+        parts = x.split(self.branch_channels, dim=1)
+        features = [enc(part) for enc, part in zip(self.encoders, parts)]
+        levels = [torch.cat([f[i] for f in features], dim=1) for i in range(len(SEG_WIDTHS))]
+        if self.mixers is not None:
+            levels = [m(level) for m, level in zip(self.mixers, levels)]
+        y = levels[-1]
+        for block, skip in zip(self.decoders, levels[-2::-1]):
+            y = block(y, skip)
+        return self.head(y)
+
+
+class SupervisedBranch(nn.Module):
+    def __init__(self, encoder, channels):
+        super().__init__()
+        self.network = SegmentationNet(encoder, [channels])
+
+
+class SupervisedLateFusion(nn.Module):
+    def __init__(self, encoder):
+        super().__init__()
+        self.parts = nn.ModuleList([SupervisedBranch(encoder, 3), SupervisedBranch(encoder, 1)])
+
+
+def find_checkpoint(weights_dir, seed):
+    roots = [Path(weights_dir), Path("ex_weights"), Path("experiment/ex_weights")]
+    for root in roots:
+        if root.is_dir():
+            found = sorted(root.glob(f"*seed{seed}_*.pt"))
+            if len(found) == 1:
+                return found[0]
+            if len(found) > 1:
+                raise RuntimeError(f"More than one checkpoint found for seed{seed} in {root}")
+    raise FileNotFoundError(f"Missing *seed{seed}_*.pt under {weights_dir}, ./ex_weights or ./experiment/ex_weights")
+
+
+def load_checkpoint(path):
+    try:
+        checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    except TypeError:
+        checkpoint = torch.load(path, map_location="cpu")
+    config = checkpoint.get("hyperparameters", checkpoint.get("config", {}))
+    encoder = str(config.get("supervised_encoder", "resnet34"))
+    if encoder not in ("resnet18", "resnet34"):
+        raise ValueError(f"Unsupported encoder {encoder} in {path.name}")
+    state = checkpoint.get("state_dict", checkpoint.get("model_state_dict"))
+    if not isinstance(state, dict):
+        raise ValueError(f"{path.name} has no state_dict")
+    model = SupervisedLateFusion(encoder)
+    model.load_state_dict(state, strict=True)
+    model.eval().to(DEVICE)
+    meta = {"encoder": encoder, "ir_norm": config.get("ir_norm", "minmax_frame"),
+            "ir_bg_sigma": float(config.get("ir_bg_sigma", 15.0)), "img_size": int(config.get("img_size", 256)),
+            "checkpoint_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "checkpoint_bytes": path.stat().st_size}
+    return model, meta
+
+
+@torch.inference_mode()
+def infer_logits(model, records, indices, args):
+    loader = DataLoader(PairDataset(records, indices), batch_size=args.batch_size, shuffle=False,
+                        num_workers=args.workers, pin_memory=DEVICE.type == "cuda")
+    output_rgb, output_ir = [], []
+    model.eval()
+    for batch in loader:
+        rgb, ir = batch["rgb"].to(DEVICE), batch["ir"].to(DEVICE)
+        z_rgb = model.parts[0].network(rgb).float().squeeze(1).cpu().numpy()
+        z_ir = model.parts[1].network(ir).float().squeeze(1).cpu().numpy()
+        output_rgb.append(z_rgb.astype(np.float16))
+        output_ir.append(z_ir.astype(np.float16))
+    return np.concatenate(output_rgb), np.concatenate(output_ir)
+
