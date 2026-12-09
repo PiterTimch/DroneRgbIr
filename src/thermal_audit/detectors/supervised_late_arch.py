@@ -1,6 +1,7 @@
 """Inference architecture matching the supervised late-fusion training script."""
 from dataclasses import dataclass, fields
 from io import BytesIO
+from pathlib import Path
 
 import numpy as np
 import torch

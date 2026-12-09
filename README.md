@@ -106,7 +106,15 @@ API доступний за `GET /health`, `POST /analyze/json`, `POST /report/m
 Вставте клітинку нижче в чистий Colab runtime. Вона клонує репозиторій, встановить проєкт, попросить завантажити вагу, якщо папка порожня, і запустить API та Cloudflare quick tunnel:
 
 ```python
-!git clone --depth 1 https://github.com/PiterTimch/DroneRgbIr.git /content/DroneRgbIr
+import os
+import subprocess
+
+repo = "/content/DroneRgbIr"
+if os.path.isdir(os.path.join(repo, ".git")):
+    subprocess.run(["git", "-C", repo, "fetch", "origin", "main"], check=True)
+    subprocess.run(["git", "-C", repo, "reset", "--hard", "origin/main"], check=True)
+else:
+    subprocess.run(["git", "clone", "--depth", "1", "https://github.com/PiterTimch/DroneRgbIr.git", repo], check=True)
 %cd /content/DroneRgbIr
 !pip install -e .
 
