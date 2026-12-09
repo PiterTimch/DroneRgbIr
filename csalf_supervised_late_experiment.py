@@ -177,7 +177,11 @@ def load_records(root, args, ir_mode):
 
 def scene_groups(records, split_seed):
     """Union visually duplicate frames so adjacent views cannot leak between splits."""
-    n = len(records)
+    original_indices = [i for i, record in enumerate(records) if not record["excluded"]]
+    active = [records[i] for i in original_indices]
+    n = len(active)
+    if not n:
+        raise RuntimeError("All frames were excluded as IR outliers")
     parent = list(range(n))
     def find(x):
         while parent[x] != x:
@@ -185,9 +189,9 @@ def scene_groups(records, split_seed):
             x = parent[x]
         return x
     for i in range(n):
-        a = records[i]
+            a = active[i]
         for j in range(i):
-            b = records[j]
+            b = active[j]
             ham = int(np.count_nonzero(a["dhash"] != b["dhash"]))
             similarity = float(np.dot(a["descriptor"], b["descriptor"]))
             if ham <= 6 or similarity >= 0.92:
@@ -196,14 +200,14 @@ def scene_groups(records, split_seed):
                     parent[max(x, y)] = min(x, y)
     rng = np.random.default_rng(split_seed)
     groups = {}
-    for idx, rec in enumerate(records):
-        groups.setdefault(find(idx), []).append(idx)
+    for idx, rec in enumerate(active):
+        groups.setdefault(find(idx), []).append(original_indices[idx])
     # Stable grouped split approximating 60/15/25 while balancing normal/defect counts.
     group_ids = list(groups)
     rng.shuffle(group_ids)
     group_ids.sort(key=lambda g: -len(groups[g]))
     target = {"train": 0.60, "val": 0.15, "test": 0.25}
-    totals = np.array([sum(not records[i]["defective"] for i in range(n)), sum(records[i]["defective"] for i in range(n))], float)
+    totals = np.array([sum(not active[i]["defective"] for i in range(n)), sum(active[i]["defective"] for i in range(n))], float)
     bins = {k: [] for k in target}
     counts = {k: np.zeros(2) for k in target}
     for group in group_ids:
@@ -518,9 +522,19 @@ def csalf(rgb_prob, ir_prob, gradient, params):
 
 
 def choose_threshold(probability, masks):
-    y = np.asarray(masks).ravel().astype(bool)
-    p = np.asarray(probability).ravel()
-    candidates = np.unique(np.quantile(p, np.linspace(0, 1, 256)))
+    y_all = np.asarray(masks).ravel().astype(bool)
+    p_all = np.asarray(probability).ravel()
+    # A balanced random pixel subset gives a stable threshold without repeatedly
+    # scanning the entire validation raster for hundreds of candidates.
+    rng = np.random.default_rng(314159)
+    positive, negative = np.flatnonzero(y_all), np.flatnonzero(~y_all)
+    count = min(250_000, len(positive), len(negative))
+    if count:
+        selected = np.r_[rng.choice(positive, count, replace=False), rng.choice(negative, count, replace=False)]
+        y, p = y_all[selected], p_all[selected]
+    else:
+        y, p = y_all, p_all
+    candidates = np.unique(np.quantile(p, np.linspace(0, 1, 128)))
     best = (float("-inf"), 0.5)
     for threshold in candidates:
         predicted = p >= threshold
@@ -561,4 +575,367 @@ def score_csalf_params(rgb_val, ir_val, grad_val, masks_val, seed):
     if best is None:
         raise RuntimeError("CSALF validation parameter search produced no finite metric")
     return dict(best), float(best_score), len(candidates)
+
+
+def au_pro(score_maps, masks, limit=0.05):
+    negatives = np.sort(score_maps[masks == 0])
+    components = []
+    for score, mask in zip(score_maps, masks):
+        labels, count = ndimage.label(mask)
+        for component in range(1, count + 1):
+            components.append(np.sort(score[labels == component]))
+    if not len(negatives) or not components:
+        return float("nan")
+    quantiles = np.linspace(0, limit, 300)
+    thresholds = np.unique(np.quantile(negatives, 1 - quantiles))
+    thresholds = np.r_[np.inf, thresholds[::-1], -np.inf]
+    fpr = np.array([(negatives >= th).mean() for th in thresholds])
+    pro = np.zeros(len(thresholds), np.float64)
+    for values in components:
+        pro += np.array([(values >= th).mean() for th in thresholds])
+    pro /= len(components)
+    order = np.argsort(fpr)
+    grid = np.linspace(0, limit, 301)
+    return float(np.trapz(np.interp(grid, fpr[order], pro[order]), grid) / limit)
+
+
+def evaluate_maps(probability, masks, threshold):
+    y = np.asarray(masks).ravel().astype(bool)
+    p = np.asarray(probability, np.float32).ravel()
+    if y.any() and (~y).any():
+        auroc = float(roc_auc_score(y, p))
+        ap = float(average_precision_score(y, p))
+        fpr, tpr, _ = roc_curve(y, p)
+        recall_1 = float(np.interp(0.01, fpr, tpr))
+        recall_5 = float(np.interp(0.05, fpr, tpr))
+    else:
+        auroc = ap = recall_1 = recall_5 = float("nan")
+    predicted = p >= threshold
+    tp = int(np.count_nonzero(predicted & y))
+    fp = int(np.count_nonzero(predicted & ~y))
+    fn = int(np.count_nonzero(~predicted & y))
+    tn = len(y) - tp - fp - fn
+    precision = tp / max(1, tp + fp)
+    recall = tp / max(1, tp + fn)
+    image_truth = np.asarray(masks).reshape(len(masks), -1).any(axis=1)
+    image_score = np.asarray(probability).reshape(len(masks), -1).max(axis=1)
+    if image_truth.any() and (~image_truth).any():
+        image_auroc = float(roc_auc_score(image_truth, image_score))
+        image_ap = float(average_precision_score(image_truth, image_score))
+    else:
+        image_auroc = image_ap = float("nan")
+    return {"image_auroc": image_auroc, "image_ap": image_ap, "pixel_auroc": auroc, "pixel_ap": ap,
+            "pixel_f1_at_val_threshold": float(2 * tp / max(1, 2 * tp + fp + fn)),
+            "pixel_precision": float(precision), "pixel_recall": float(recall),
+            "pixel_iou": float(tp / max(1, tp + fp + fn)), "recall_at_fpr_01": recall_1,
+            "recall_at_fpr_05": recall_5, "au_pro_05": au_pro(np.asarray(probability), np.asarray(masks))}
+
+
+def tune_seed(seed, logits_rgb, logits_ir, indices, records, split, out):
+    val_ids, test_ids = split["val"], split["test"]
+    masks_val = np.stack([records[i]["mask"] for i in val_ids])
+    masks_test = np.stack([records[i]["mask"] for i in test_ids])
+    rgb_v_raw, ir_v_raw = logits_rgb[val_ids].astype(np.float32), logits_ir[val_ids].astype(np.float32)
+    rgb_t_raw, ir_t_raw = logits_rgb[test_ids].astype(np.float32), logits_ir[test_ids].astype(np.float32)
+    rgb_cal = fit_temperature_bias(rgb_v_raw, masks_val, seed * 2)
+    ir_cal = fit_temperature_bias(ir_v_raw, masks_val, seed * 2 + 1)
+    rgb_v, ir_v = calibrate(rgb_v_raw, rgb_cal), calibrate(ir_v_raw, ir_cal)
+    rgb_t, ir_t = calibrate(rgb_t_raw, rgb_cal), calibrate(ir_t_raw, ir_cal)
+    metrics, predictions, thresholds, details = {}, {}, {}, {"rgb_calibration": rgb_cal, "ir_calibration": ir_cal}
+
+    # L0: global raw-logit late-fusion weights from the paper's fixed candidate set.
+    w0 = choose_fusion_weight(rgb_v_raw, ir_v_raw, masks_val)
+    p0_v = stable_sigmoid(w0 * rgb_v_raw + (1 - w0) * ir_v_raw).astype(np.float32)
+    p0_t = stable_sigmoid(w0 * rgb_t_raw + (1 - w0) * ir_t_raw).astype(np.float32)
+    thresholds["L0"] = choose_threshold(p0_v, masks_val)
+    predictions["L0"] = p0_t
+    details["L0"] = {"rgb_weight": w0}
+
+    # L1: independently calibrated probability maps, then globally averaged.
+    w1 = choose_fusion_weight(rgb_v, ir_v, masks_val)
+    p1_v = w1 * rgb_v + (1 - w1) * ir_v
+    p1_t = w1 * rgb_t + (1 - w1) * ir_t
+    thresholds["L1"] = choose_threshold(p1_v, masks_val)
+    predictions["L1"] = p1_t.astype(np.float32)
+    details["L1"] = {"rgb_weight": w1}
+
+    # L2: calibrated maps plus local maximum support to tolerate 1-2 px parallax.
+    best_l2 = (-np.inf, None, None)
+    for radius in (1, 2):
+        support = local_envelope(ir_v, radius)
+        for alignment in (0.5, 1.0):
+            fused = w1 * rgb_v + (1 - w1) * ((1 - alignment) * ir_v + alignment * support)
+            score = average_precision(masks_val, fused)
+            if score > best_l2[0]:
+                best_l2 = (score, radius, alignment)
+    _, radius, alignment = best_l2
+    ir_v_align = (1 - alignment) * ir_v + alignment * local_envelope(ir_v, radius)
+    ir_t_align = (1 - alignment) * ir_t + alignment * local_envelope(ir_t, radius)
+    p2_v = w1 * rgb_v + (1 - w1) * ir_v_align
+    p2_t = w1 * rgb_t + (1 - w1) * ir_t_align
+    thresholds["L2"] = choose_threshold(p2_v, masks_val)
+    predictions["L2"] = p2_t.astype(np.float32)
+    details["L2"] = {"rgb_weight": w1, "radius_px": radius, "lambda_align": alignment, "validation_pixel_ap": float(best_l2[0])}
+
+    # L3: confidence-adaptive spatial fusion; search only validation pixels.
+    grad_v, grad_t = ir_gradient(records, val_ids), ir_gradient(records, test_ids)
+    params, search_ap, candidate_count = score_csalf_params(rgb_v, ir_v, grad_v, masks_val, seed)
+    p3_v = csalf(rgb_v, ir_v, grad_v, params)
+    p3_t = csalf(rgb_t, ir_t, grad_t, params)
+    thresholds["L3"] = choose_threshold(p3_v, masks_val)
+    predictions["L3"] = p3_t
+    details["L3"] = {**params, "validation_search_pixel_ap_downsampled": search_ap, "candidates_tested": candidate_count}
+
+    for method, probability in predictions.items():
+        metrics[method] = evaluate_maps(probability, masks_test, thresholds[method])
+        metrics[method].update({"seed": seed, "method": method, "threshold_val": thresholds[method],
+                                "val_pixel_ap": average_precision(masks_val, {"L0": p0_v, "L1": p1_v, "L2": p2_v, "L3": p3_v}[method])})
+    # Keep only compact example data; full maps are held once for aggregate figures.
+    details["split_counts"] = {"val": len(val_ids), "test": len(test_ids)}
+    return metrics, predictions, details
+
+
+def aggregate_metrics(rows):
+    metrics = [k for k, value in rows[0].items() if isinstance(value, (int, float)) and k not in ("seed",)]
+    result = []
+    for method in ("L0", "L1", "L2", "L3"):
+        selected = [r for r in rows if r["method"] == method]
+        row = {"method": method, "n_seeds": len(selected)}
+        for key in metrics:
+            values = np.array([r[key] for r in selected], np.float64)
+            values = values[np.isfinite(values)]
+            mean = float(values.mean()) if len(values) else float("nan")
+            half = float(student_t.ppf(0.975, len(values) - 1) * values.std(ddof=1) / math.sqrt(len(values))) if len(values) > 1 else float("nan")
+            row[f"{key}_mean"] = mean
+            row[f"{key}_ci95_low"] = mean - half if np.isfinite(half) else mean
+            row[f"{key}_ci95_high"] = mean + half if np.isfinite(half) else mean
+        result.append(row)
+    return result
+
+
+def write_csv(path, rows):
+    if not rows:
+        return
+    columns = list(dict.fromkeys(k for row in rows for k in row))
+    with path.open("w", newline="", encoding="utf-8-sig") as stream:
+        writer = csv.DictWriter(stream, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def plot_metrics(aggregate, out):
+    methods = [r["method"] for r in aggregate]
+    figures = [("pixel_auroc", "Pixel AUROC"), ("pixel_ap", "Pixel Average Precision"),
+               ("pixel_f1_max", "Pixel F1 at validation threshold"), ("au_pro_05", "AU-PRO (FPR ≤ 5%)")]
+    fig, axes = plt.subplots(2, 2, figsize=(11, 8), constrained_layout=True)
+    for ax, (metric, title) in zip(axes.flat, figures):
+        means = np.array([r[f"{metric}_mean"] for r in aggregate])
+        low = np.array([r[f"{metric}_ci95_low"] for r in aggregate])
+        high = np.array([r[f"{metric}_ci95_high"] for r in aggregate])
+        ax.bar(methods, means, color=["#8395a7", "#2e86de", "#10ac84", "#ee5253"])
+        ax.errorbar(methods, means, yerr=[means - low, high - means], fmt="none", ecolor="#222", capsize=4)
+        ax.set_title(title); ax.set_ylim(0, 1); ax.grid(axis="y", alpha=0.2)
+    fig.suptitle("Supervised late fusion: five seeds, mean and 95% t interval")
+    path = out / "metrics_comparison.png"
+    fig.savefig(path, dpi=180)
+    plt.close(fig)
+    return path
+
+
+def plot_seed_metrics(rows, out):
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4), constrained_layout=True)
+    for ax, metric in zip(axes, ("pixel_auroc", "pixel_ap")):
+        for method in ("L0", "L1", "L2", "L3"):
+            selected = sorted((r for r in rows if r["method"] == method), key=lambda r: r["seed"])
+            ax.plot([r["seed"] for r in selected], [r[metric] for r in selected], marker="o", label=method)
+        ax.set_title(metric.replace("_", " ").upper()); ax.set_xlabel("Seed"); ax.set_ylim(0, 1); ax.grid(alpha=0.25)
+    axes[1].legend()
+    path = out / "per_seed_metrics.png"
+    fig.savefig(path, dpi=180)
+    plt.close(fig)
+    return path
+
+
+def plot_examples(records, test_ids, maps_by_method, out):
+    # Pick a test frame with non-empty ground truth and median defect area.
+    candidates = [i for i in test_ids if records[i]["mask"].any()]
+    if not candidates:
+        candidates = list(test_ids)
+    idx = sorted(candidates, key=lambda i: records[i]["mask"].mean())[len(candidates) // 2]
+    rec = records[idx]
+    rgb = rec["rgb"].astype(np.float32) / 255
+    ir = rec["ir_raw"]
+    cols = ["Input RGB", "Input IR", "Ground truth", "L0", "L1", "L2", "L3 overlay"]
+    fig, axes = plt.subplots(1, len(cols), figsize=(19, 3.4), constrained_layout=True)
+    for ax, title in zip(axes, cols):
+        ax.set_title(title); ax.axis("off")
+    axes[0].imshow(rgb)
+    axes[1].imshow(ir, cmap="inferno")
+    axes[2].imshow(rec["mask"], cmap="gray", vmin=0, vmax=1)
+    for ax, method in zip(axes[3:6], ("L0", "L1", "L2")):
+        position = list(test_ids).index(idx)
+        ax.imshow(maps_by_method[method][position], cmap="magma", vmin=0, vmax=1)
+    position = list(test_ids).index(idx)
+    axes[6].imshow(rgb)
+    axes[6].imshow(maps_by_method["L3"][position], cmap="magma", alpha=0.5, vmin=0, vmax=1)
+    path = out / "qualitative_example.png"
+    fig.savefig(path, dpi=170)
+    plt.close(fig)
+    return path, rec["id"]
+
+
+def write_report_pdf(out, aggregate, comparison_plot, seed_plot, example_plot, conclusion, run_info):
+    pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=True, margin=15)
+    font_regular = next((p for p in (
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"),
+        Path("C:/Windows/Fonts/arial.ttf")) if p.is_file()), None)
+    font_bold = next((p for p in (
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        Path("/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf"),
+        Path("C:/Windows/Fonts/arialbd.ttf")) if p.is_file()), None)
+    if font_regular:
+        pdf.add_font("Report", "", str(font_regular))
+        if font_bold:
+            pdf.add_font("Report", "B", str(font_bold))
+        family = "Report"
+    else:
+        family = "Helvetica"
+    def add_text(value, size=10, bold=False):
+        pdf.set_font(family, "B" if bold and font_bold else "", size)
+        safe = value if family == "Report" else value.encode("latin-1", "replace").decode("latin-1")
+        pdf.multi_cell(0, 5, safe)
+    pdf.add_page()
+    add_text("CSALF: supervised late-fusion experiment", 17, True)
+    add_text("RGB + IR segmentation | five trained seeds", 11)
+    add_text(f"Generated UTC: {run_info['generated_utc']}")
+    add_text(f"Dataset pairs: {run_info['pairs']} | train/val/test: {run_info['train_frames']}/{run_info['val_frames']}/{run_info['test_frames']}")
+    add_text(f"Split: {run_info['split_source']}")
+    add_text("Methods: L0 raw-logit average; L1 independently calibrated probability average; L2 plus a local IR support envelope; L3 full confidence-adaptive CSALF.", 10)
+    add_text("Results (mean with 95% Student-t confidence interval across seeds)", 12, True)
+    for row in aggregate:
+        add_text(f"{row['method']}: image AP {row['image_ap_mean']:.4f}; pixel AP {row['pixel_ap_mean']:.4f} [{row['pixel_ap_ci95_low']:.4f}, {row['pixel_ap_ci95_high']:.4f}], "
+                 f"AUROC {row['pixel_auroc_mean']:.4f}, F1@val threshold {row['pixel_f1_at_val_threshold_mean']:.4f}, AU-PRO@5% {row['au_pro_05_mean']:.4f}")
+    add_text("Conclusion", 12, True)
+    add_text(conclusion)
+    add_text("Protocol: hyperparameters, calibration, fusion weights, and segmentation threshold were selected using validation only. The test split was used for final metric calculation. The 95% intervals use five seed-level results and should be interpreted cautiously with this small sample count.", 9)
+    for title, image in (("Aggregate comparison", comparison_plot), ("Per-seed results", seed_plot), ("Qualitative test example", example_plot)):
+        pdf.add_page()
+        add_text(title, 14, True)
+        pdf.image(str(image), x=10, y=28, w=190)
+    pdf.output(str(out / "report.pdf"))
+
+
+def write_markdown(out, rows, aggregate, details, split, meta_by_seed, example_id, conclusion, run_info):
+    lines = ["# CSALF supervised late-fusion experiment", "", f"Generated (UTC): {run_info['generated_utc']}",
+             f"Dataset: {run_info['pairs']} RGB/IR pairs, classes {run_info['classes']}; split: {split['source']}.",
+             f"Frames: train {len(split['train'])}, validation {len(split['val'])}, test {len(split['test'])}; IR outliers excluded: {split['excluded_ir_outliers']}.",
+             "", "## Method", "", "L0 uses a validation-selected static average of raw branch logits. L1 independently fits affine temperature calibration for RGB and IR before a static probability average. L2 adds a validation-selected 1–2 pixel local maximum envelope to IR probabilities. L3 adds normalized entropy confidence, local IR Sobel-gradient weighting, and weighted Noisy-OR. All learned parameters and thresholds use validation only; test labels are used only for final metrics.",
+             "", "## Results", "", "Mean and 95% Student-t confidence interval across the five trained seeds.", "",
+             "| Method | Image AUROC | Image AP | Pixel AUROC | Pixel AP | F1 at val threshold | Recall @ 1% FPR | Recall @ 5% FPR | AU-PRO @ 5% FPR |", "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for row in aggregate:
+        lines.append(f"| {row['method']} | {row['image_auroc_mean']:.4f} | {row['image_ap_mean']:.4f} | "
+                     f"{row['pixel_auroc_mean']:.4f} [{row['pixel_auroc_ci95_low']:.4f}, {row['pixel_auroc_ci95_high']:.4f}] | "
+                     f"{row['pixel_ap_mean']:.4f} [{row['pixel_ap_ci95_low']:.4f}, {row['pixel_ap_ci95_high']:.4f}] | "
+                     f"{row['pixel_f1_at_val_threshold_mean']:.4f} | {row['recall_at_fpr_01_mean']:.4f} | {row['recall_at_fpr_05_mean']:.4f} | {row['au_pro_05_mean']:.4f} |")
+    lines += ["", "![Metric comparison](metrics_comparison.png)", "", "![Per-seed scores](per_seed_metrics.png)",
+              "", "## Visual example", "", f"Test image `{example_id}`; see [qualitative image](qualitative_example.png).", "",
+              "## Interpretation", "", conclusion,
+              "", "## Validation-selected parameters", ""]
+    for seed in SEEDS:
+        d = details[seed]
+        lines.append(f"- **Seed {seed}:** calibration RGB `T={d['rgb_calibration']['temperature']:.4g}, b={d['rgb_calibration']['bias']:.4g}`; "
+                     f"IR `T={d['ir_calibration']['temperature']:.4g}, b={d['ir_calibration']['bias']:.4g}`; "
+                     f"L0 RGB weight `{d['L0']['rgb_weight']}`, L1 RGB weight `{d['L1']['rgb_weight']}`, "
+                     f"L2 radius `{d['L2']['radius_px']}`, alignment `{d['L2']['lambda_align']}`, L3 `{json.dumps(d['L3'], ensure_ascii=False)}`.")
+    lines += ["", "## Checkpoint files", ""]
+    for seed in SEEDS:
+        m = meta_by_seed[seed]
+        lines.append(f"- Seed {seed}: `{m['checkpoint_name']}`, SHA-256 `{m['checkpoint_sha256']}`, {m['checkpoint_bytes']:,} bytes; encoder `{m['encoder']}`, IR norm `{m['ir_norm']}`.")
+    lines += ["", "## Limitations", "", "Metrics depend on the selected defect class IDs and dataset split. Five seeds provide limited precision for uncertainty estimates. Thermal intensities are model inputs and are not converted into physical temperature.", ""]
+    (out / "report.md").write_text("\n".join(lines), encoding="utf-8")
+
+
+def main():
+    args = parse_args()
+    if args.img_size < 64 or args.img_size % 32:
+        raise ValueError("--img-size must be at least 64 and divisible by 32")
+    torch.manual_seed(args.split_seed)
+    np.random.seed(args.split_seed)
+    random.seed(args.split_seed)
+    out = Path(args.output_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    cache_dir = out / "cache"
+    models, meta_by_seed = {}, {}
+    checkpoint_paths = {seed: find_checkpoint(args.weights_dir, seed) for seed in SEEDS}
+    for seed, path in checkpoint_paths.items():
+        model, meta = load_checkpoint(path)
+        if meta["img_size"] != args.img_size:
+            raise ValueError(f"Seed {seed} expects image size {meta['img_size']}, received {args.img_size}")
+        models[seed] = model
+        meta["checkpoint_name"] = path.name
+        meta_by_seed[seed] = meta
+        print(f"Checkpoint seed {seed}: {path} ({meta['checkpoint_bytes']:,} bytes, SHA {meta['checkpoint_sha256'][:12]}…)", flush=True)
+    preprocessing = {(m["ir_norm"], m["ir_bg_sigma"]) for m in meta_by_seed.values()}
+    if len(preprocessing) != 1:
+        raise ValueError(f"The five checkpoints disagree on IR preprocessing: {sorted(preprocessing)}")
+    ir_norm, ir_bg_sigma = next(iter(preprocessing))
+    root = obtain_dataset(args)
+    print(f"Dataset root: {root}", flush=True)
+    records = load_records(root, args, ir_norm)
+    split = make_splits(root, records, args.split_seed)
+    split_payload = {"source": split["source"], "train": [records[i]["id"] for i in split["train"]],
+                     "val": [records[i]["id"] for i in split["val"]], "test": [records[i]["id"] for i in split["test"]],
+                     "excluded_ir_outliers": split["excluded_ir_outliers"], "classes": args.classes}
+    (out / "split.json").write_text(json.dumps(split_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    all_rows, details_by_seed, maps_by_method = [], {}, {m: [] for m in ("L0", "L1", "L2", "L3")}
+    for seed in SEEDS:
+        print(f"\nSeed {seed}: inference, validation tuning, final test metrics", flush=True)
+        rgb_logits, ir_logits = cache_logits(seed, models[seed], meta_by_seed[seed], records, args, cache_dir, args.resume)
+        metrics, predictions, details = tune_seed(seed, rgb_logits, ir_logits, split["test"], records, split, out)
+        all_rows.extend(metrics[m] for m in ("L0", "L1", "L2", "L3"))
+        details_by_seed[seed] = details
+        for method in maps_by_method:
+            maps_by_method[method].append(predictions[method])
+        del rgb_logits, ir_logits, predictions
+        if DEVICE.type == "cuda":
+            torch.cuda.empty_cache()
+    aggregate = aggregate_metrics(all_rows)
+    write_csv(out / "metrics_by_seed.csv", all_rows)
+    write_csv(out / "metrics_summary.csv", aggregate)
+    np.savez_compressed(out / "test_maps_mean.npz", **{m: np.mean(v, axis=0).astype(np.float16) for m, v in maps_by_method.items()},
+                        test_ids=np.asarray([records[i]["id"] for i in split["test"]]))
+    comparison_plot = plot_metrics(aggregate, out)
+    seed_plot = plot_seed_metrics(all_rows, out)
+    mean_maps = {m: np.mean(v, axis=0).astype(np.float32) for m, v in maps_by_method.items()}
+    example_plot, example_id = plot_examples(records, split["test"], mean_maps, out)
+    base = next(r for r in aggregate if r["method"] == "L0")
+    full = next(r for r in aggregate if r["method"] == "L3")
+    improvement = full["pixel_ap_mean"] - base["pixel_ap_mean"]
+    if improvement > 0:
+        conclusion = (f"L3 achieved the highest/greater pixel AP than L0 by {improvement:.4f} absolute "
+                     f"({100 * improvement:.2f} percentage points): {full['pixel_ap_mean']:.4f} versus {base['pixel_ap_mean']:.4f}. "
+                     "This is evidence on this split, not proof of generalization; inspect the seed intervals and qualitative map before drawing a broad conclusion.")
+    elif improvement < 0:
+        conclusion = (f"L3 pixel AP was lower than L0 by {abs(improvement):.4f} absolute "
+                     f"({full['pixel_ap_mean']:.4f} versus {base['pixel_ap_mean']:.4f}). Calibration/adaptive fusion did not improve the mean ranking metric on this split; compare L1/L2 and inspect the example maps.")
+    else:
+        conclusion = f"L3 and L0 have equal mean pixel AP ({full['pixel_ap_mean']:.4f}) on this split. Other metrics and seed-level variation determine whether the calibrated method is useful."
+    run_info = {"generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"), "pairs": len(records),
+                "train_frames": len(split["train"]), "val_frames": len(split["val"]), "test_frames": len(split["test"]),
+                "split_source": split["source"], "classes": args.classes, "ir_norm": ir_norm,
+                "ir_bg_sigma": ir_bg_sigma, "device": str(DEVICE), "img_size": args.img_size}
+    write_markdown(out, all_rows, aggregate, details_by_seed, split, meta_by_seed, example_id, conclusion, run_info)
+    write_report_pdf(out, aggregate, comparison_plot, seed_plot, example_plot, conclusion, run_info)
+    manifest = {"run": run_info, "checkpoints": meta_by_seed, "split": split_payload, "per_seed": details_by_seed,
+                "metrics_summary": aggregate, "outputs": [p.name for p in sorted(out.iterdir()) if p.is_file()]}
+    (out / "run_manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    print("\nCompleted. Report artifacts:", flush=True)
+    for name in ("report.pdf", "report.md", "metrics_comparison.png", "per_seed_metrics.png", "qualitative_example.png", "metrics_by_seed.csv", "metrics_summary.csv", "run_manifest.json"):
+        print(f"  {out / name}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
 
