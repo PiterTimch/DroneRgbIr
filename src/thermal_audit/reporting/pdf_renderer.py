@@ -24,6 +24,19 @@ def _plain(text: str) -> str:
 def _wrap(text: str, pdf: FPDF, width: float) -> list[str]:
     lines, current = [], ""
     for word in text.split():
+        if pdf.get_string_width(word) > width:
+            if current:
+                lines.append(current)
+                current = ""
+            chunk = ""
+            for character in word:
+                if chunk and pdf.get_string_width(chunk + character) > width:
+                    lines.append(chunk)
+                    chunk = character
+                else:
+                    chunk += character
+            current = chunk
+            continue
         candidate = f"{current} {word}".strip()
         if current and pdf.get_string_width(candidate) > width:
             lines.append(current)
@@ -103,7 +116,7 @@ class PdfRenderer:
             nonlocal table_rows
             if not table_rows:
                 return
-            widths = [52, 28, pdf.w - pdf.l_margin - pdf.r_margin - 80]
+            widths = [62, 36, pdf.w - pdf.l_margin - pdf.r_margin - 98]
             line_height = 4.3
             for row_index, row in enumerate(table_rows):
                 if len(row) != 3:
