@@ -118,6 +118,19 @@ else:
 %cd /content/DroneRgbIr
 !pip install -e .
 
+# Secrets треба прочитати в kernel ноутбука й передати дочірньому процесу.
+from google.colab import userdata
+for name in ("GROQ_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY"):
+    try:
+        value = userdata.get(name)
+        if value:
+            os.environ[name] = value.strip()
+            print(f"{name}: передано")
+        else:
+            print(f"{name}: порожній")
+    except Exception as exc:
+        print(f"{name}: не прочитано ({type(exc).__name__})")
+
 from pathlib import Path
 weight_dir = Path("weights")
 weight_dir.mkdir(exist_ok=True)
