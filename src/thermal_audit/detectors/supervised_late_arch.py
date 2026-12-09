@@ -188,7 +188,11 @@ def build_late_fusion_checkpoint(checkpoint: dict) -> tuple[LateFusionInference,
         raise ValueError("Checkpoint має містити статистики нормалізації для RGB та IR.")
     model.statistics = [(float(mean), max(float(std), 1e-8)) for mean, std in stats]
     model.method = str(checkpoint.get("late_method", checkpoint.get("method", "max")))
-    model.weight = float(checkpoint.get("late_rgb_weight") or checkpoint.get("late_weight", 0.5))
+    fusion_weight = next(
+        (checkpoint[key] for key in ("late_rgb_weight", "late_weight", "weight") if checkpoint.get(key) is not None),
+        0.5,
+    )
+    model.weight = float(fusion_weight)
     model.sigma = float(checkpoint.get("smooth_sigma", config.smooth_sigma_supervised))
     model.eval()
     inference = LateFusionInference(model).eval()
