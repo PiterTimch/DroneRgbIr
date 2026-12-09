@@ -1,5 +1,5 @@
 import asyncio
-from pathlib import Path
+import pathlib
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import PlainTextResponse, Response
@@ -14,14 +14,14 @@ router=APIRouter()
 async def _process(rgb_file:UploadFile,ir_file:UploadFile,sample_id:str|None,service:AuditService):
     rgb,ir=await rgb_file.read(),await ir_file.read()
     if not rgb or not ir: raise HTTPException(400,"Обидва файли (rgb_file та ir_file) мають бути непорожніми.")
-    sid=sample_id or Path(rgb_file.filename or ir_file.filename or "sample").stem
+    sid=sample_id or pathlib.Path(rgb_file.filename or ir_file.filename or "sample").stem
     try:
         async with GPU_LOCK: result=await asyncio.to_thread(service.analyze,rgb,ir,sid)
     except ValueError as exc: raise HTTPException(400,str(exc)) from exc
     markdown,model=await asyncio.to_thread(service.markdown,result)
     weight_path=getattr(service.detector,"weights_path",None)
     if weight_path:
-        weight_id=Path(weight_path).resolve().relative_to(get_settings().weights_dir.resolve()).as_posix()
+        weight_id=pathlib.Path(weight_path).resolve().relative_to(get_settings().weights_dir.resolve()).as_posix()
     else:
         weight_id="injected-model"
     return result,markdown,model,weight_id

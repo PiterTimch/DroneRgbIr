@@ -1,6 +1,6 @@
 import asyncio
 from functools import lru_cache
-from pathlib import Path
+import pathlib
 
 from fastapi import Form, HTTPException
 
@@ -23,7 +23,7 @@ def list_weights() -> list[dict]:
 @lru_cache(maxsize=1)
 def _service_for_path(path: str, modified_ns: int, size: int, model_type: str) -> AuditService:
     settings=get_settings()
-    detector=DetectorFactory.create(settings,Path(path))
+    detector=DetectorFactory.create(settings,pathlib.Path(path))
     return AuditService(detector,ReportService(LLMReportGenerator(settings)))
 
 
