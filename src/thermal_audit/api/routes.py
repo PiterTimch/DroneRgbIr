@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import pathlib
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -9,6 +10,7 @@ from thermal_audit.config import get_settings
 from thermal_audit.services.audit_service import AuditService
 
 router=APIRouter()
+logger=logging.getLogger(__name__)
 
 
 async def _process(rgb_file:UploadFile,ir_file:UploadFile,sample_id:str|None,service:AuditService):
@@ -58,5 +60,9 @@ async def markdown(rgb_file:UploadFile=File(...),ir_file:UploadFile=File(...),sa
 @router.post("/report/pdf")
 async def pdf(rgb_file:UploadFile=File(...),ir_file:UploadFile=File(...),sample_id:str|None=Form(None),service:AuditService=Depends(get_audit_service),renderer=Depends(get_pdf_renderer)):
     result,text,model,weight_id=await _process(rgb_file,ir_file,sample_id,service)
-    data=await asyncio.to_thread(renderer.render,text,result,model)
+    try:
+        data=await asyncio.to_thread(renderer.render,text,result,model)
+    except Exception as exc:
+        logger.exception("PDF generation failed for sample %s",result.sample_id)
+        raise HTTPException(status_code=500,detail=f"Не вдалося сформувати PDF: {type(exc).__name__}: {exc}") from exc
     return Response(data,media_type="application/pdf",headers={"Content-Disposition":f'attachment; filename="energy_audit_{result.sample_id}.pdf"',"X-AI-Model-Used":model,"X-Weights-ID":weight_id})
