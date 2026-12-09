@@ -8,35 +8,176 @@ from thermal_audit.domain.models import AnalysisResult
 
 
 def _font_paths():
-    candidates=[("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf","/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),("C:/Windows/Fonts/arial.ttf","C:/Windows/Fonts/arialbd.ttf")]
-    return next(((a,b) for a,b in candidates if Path(a).exists()),None)
+    candidates = [
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        ("C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/arialbd.ttf"),
+    ]
+    return next(((regular, bold) for regular, bold in candidates if Path(regular).exists()), None)
+
+
+def _plain(text: str) -> str:
+    text = re.sub(r"!\[([^]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"[\u2010-\u2015\u2212]", "-", text)
+    return re.sub(r"[*`_]", "", text).strip()
+
+
+def _wrap(text: str, pdf: FPDF, width: float) -> list[str]:
+    lines, current = [], ""
+    for word in text.split():
+        candidate = f"{current} {word}".strip()
+        if current and pdf.get_string_width(candidate) > width:
+            lines.append(current)
+            current = word
+        else:
+            current = candidate
+    if current or not lines:
+        lines.append(current)
+    return lines
 
 
 class PdfRenderer:
-    def render(self,markdown:str,result:AnalysisResult,model_used:str)->bytes:
-        pdf=FPDF(); pdf.set_auto_page_break(True,margin=14); pdf.add_page()
-        fonts=_font_paths()
-        if fonts: pdf.add_font("Audit","",fonts[0]); pdf.add_font("Audit","B",fonts[1] if Path(fonts[1]).exists() else fonts[0]); family="Audit"
-        else: family="Helvetica"
-        pdf.set_font(family,"B",12); pdf.multi_cell(0,7,"Технічний аудит RGB + IR")
-        pdf.set_font(family,"",9); pdf.multi_cell(0,5,f"Зразок: {result.sample_id} | Аналітика: {model_used}")
-        pdf.image(BytesIO(result.panel_png_bytes),w=190); pdf.ln(4)
-        table=[]
-        def flush():
-            nonlocal table
-            if not table:return
-            rows=[r for r in table if not all(set(c.strip()) <= {"-",":"} for c in r)]
-            for i,row in enumerate(rows):
-                pdf.set_font(family,"B" if i==0 else "",8)
-                for cell in row: pdf.multi_cell(0,4.5,re.sub(r"[*`_]","",cell),new_x="LMARGIN",new_y="NEXT")
-            table=[]
-        for raw in markdown.splitlines():
-            line=raw.strip()
-            if line.startswith("|"): table.append([x.strip() for x in line.strip("|").split("|")]); continue
-            flush()
-            if not line: pdf.ln(2); continue
-            if line.startswith("#"): pdf.set_font(family,"B",11)
-            elif line.startswith(("- ","* ")): line="• "+line[2:]; pdf.set_font(family,"",9)
-            else: pdf.set_font(family,"",9)
-            pdf.multi_cell(0,5,re.sub(r"[*`]","",line.lstrip("# ")))
-        flush(); data=pdf.output(); return bytes(data) if isinstance(data,(bytes,bytearray)) else data.encode("latin1")
+    def render(self, markdown: str, result: AnalysisResult, model_used: str) -> bytes:
+        fonts = _font_paths()
+
+        class AuditPDF(FPDF):
+            def header(self):
+                if self.page_no() > 1:
+                    self.set_y(9)
+                    self.set_font(family, "B", 8)
+                    self.set_text_color(70, 82, 94)
+                    self.cell(0, 5, "ЗВІТ ЗА РЕЗУЛЬТАТАМИ ОБСТЕЖЕННЯ RGB + IR", align="L")
+                    self.set_draw_color(170, 180, 188)
+                    self.line(self.l_margin, 16, self.w - self.r_margin, 16)
+                    self.set_y(21)
+
+            def footer(self):
+                self.set_y(-12)
+                self.set_draw_color(170, 180, 188)
+                self.line(self.l_margin, self.get_y(), self.w - self.r_margin, self.get_y())
+                self.set_y(-10)
+                self.set_font(family, "", 8)
+                self.set_text_color(90, 98, 105)
+                self.cell(0, 6, f"Зразок: {result.sample_id}    |    Сторінка {self.page_no()}/{{nb}}", align="R")
+
+        pdf = AuditPDF()
+        pdf.set_auto_page_break(auto=True, margin=16)
+        pdf.alias_nb_pages()
+        if fonts:
+            regular, bold = fonts
+            pdf.add_font("Audit", "", regular)
+            pdf.add_font("Audit", "B", bold if Path(bold).exists() else regular)
+            family = "Audit"
+        else:
+            family = "Helvetica"
+
+        pdf.add_page()
+        pdf.set_text_color(30, 39, 48)
+        pdf.set_font(family, "B", 15)
+        pdf.multi_cell(0, 8, "ЗВІТ ЗА РЕЗУЛЬТАТАМИ\nТЕРМОВІЗІЙНОГО ТА ВІЗУАЛЬНОГО ОБСТЕЖЕННЯ (RGB + IR)", align="C")
+        pdf.ln(4)
+        pdf.set_font(family, "B", 10)
+        pdf.cell(0, 6, f"Ідентифікатор зразка: {result.sample_id}", ln=1)
+        pdf.set_font(family, "", 9)
+        pdf.cell(0, 5, f"Дата аналізу (UTC): {result.generated_at_utc}", ln=1)
+        pdf.cell(0, 5, "Об'єкт / адреса: не надано", ln=1)
+        pdf.cell(0, 5, f"Категорія технічного стану: {result.quant_metrics.condition_category}", ln=1)
+        pdf.ln(4)
+        pdf.set_font(family, "", 9)
+        pdf.multi_cell(0, 5, "Метою аналізу є виявлення локальних відхилень на наданій парі RGB та IR зображень. Звіт містить результати автоматизованого аналізу; він не замінює натурне обстеження та інструментальні вимірювання.")
+        pdf.ln(3)
+        pdf.set_font(family, "B", 10)
+        pdf.cell(0, 6, "Матеріали обстеження", ln=1)
+        pdf.set_font(family, "", 8)
+        pdf.multi_cell(0, 4.5, "Вихідні кадри та карти виявлених зон. IR-показники сервісу нормовані й не відображають температуру в °C.")
+        pdf.image(BytesIO(result.panel_png_bytes), x=pdf.l_margin, w=pdf.w - pdf.l_margin - pdf.r_margin)
+        pdf.ln(3)
+        pdf.set_font(family, "", 8)
+        pdf.multi_cell(0, 4.5, f"Аналітика звіту: {model_used}")
+
+        # Render the model/fallback analysis as a formal report body.
+        lines = markdown.splitlines()
+        in_table = False
+        table_rows: list[list[str]] = []
+
+        def flush_table():
+            nonlocal table_rows
+            if not table_rows:
+                return
+            widths = [52, 28, pdf.w - pdf.l_margin - pdf.r_margin - 80]
+            line_height = 4.3
+            for row_index, row in enumerate(table_rows):
+                if len(row) != 3:
+                    pdf.set_font(family, "", 8)
+                    pdf.multi_cell(0, 4.5, " | ".join(row))
+                    continue
+                style = "B" if row_index == 0 else ""
+                pdf.set_font(family, style, 8)
+                cells = []
+                for index, content in enumerate(row):
+                    pdf.set_font(family, "B" if row_index == 0 else "", 8)
+                    cells.append(_wrap(_plain(content), pdf, widths[index] - 2))
+                row_height = max(map(len, cells)) * line_height + 2
+                if pdf.get_y() + row_height > pdf.page_break_trigger:
+                    pdf.add_page()
+                x, y = pdf.l_margin, pdf.get_y()
+                for index, cell_lines in enumerate(cells):
+                    pdf.set_xy(x, y)
+                    pdf.multi_cell(widths[index], line_height, "\n".join(cell_lines), border=1, new_x="RIGHT", new_y="TOP", max_line_height=line_height)
+                    x += widths[index]
+                pdf.set_xy(pdf.l_margin, y + row_height)
+            pdf.ln(2)
+            table_rows = []
+
+        for raw in lines:
+            line = raw.strip()
+            if line.startswith("|"):
+                in_table = True
+                row = [part.strip() for part in line.strip("|").split("|")]
+                if row and all(set(cell) <= {"-", ":"} for cell in row):
+                    continue
+                table_rows.append(row)
+                continue
+            if in_table:
+                flush_table()
+                in_table = False
+            if not line or line.startswith("# "):
+                continue
+            if line.startswith(("**Ідентифікатор зразка:**", "**Дата аналізу", "**Об'єкт / адреса:**", "**Категорія технічного стану:**")):
+                continue
+            if line.startswith(">"):
+                pdf.set_font(family, "", 8)
+                pdf.set_text_color(90, 98, 105)
+                pdf.multi_cell(0, 4.5, _plain(line.lstrip("> ")))
+                pdf.set_text_color(30, 39, 48)
+                continue
+            if line.startswith("## "):
+                pdf.ln(3)
+                pdf.set_font(family, "B", 11)
+                pdf.set_text_color(34, 63, 83)
+                pdf.multi_cell(0, 6, _plain(line[3:]))
+                pdf.set_text_color(30, 39, 48)
+                continue
+            if line.startswith("**") and line.endswith("**"):
+                pdf.set_font(family, "B", 9)
+                pdf.multi_cell(0, 5, _plain(line))
+                continue
+            pdf.set_font(family, "", 9)
+            line = re.sub(r"^[-*]\s+", "•  ", line)
+            line = re.sub(r"^\d+\.\s+", "•  ", line)
+            pdf.multi_cell(0, 5, _plain(line))
+        flush_table()
+
+        if pdf.get_y() > pdf.page_break_trigger - 30:
+            pdf.add_page()
+        pdf.ln(6)
+        pdf.set_draw_color(110, 120, 128)
+        pdf.line(pdf.l_margin, pdf.get_y(), pdf.w - pdf.r_margin, pdf.get_y())
+        pdf.ln(5)
+        pdf.set_font(family, "", 9)
+        pdf.cell(0, 5, "Технічний спеціаліст  ______________________________", ln=1)
+        pdf.set_x(pdf.w - 76)
+        pdf.cell(34, 5, "Дата __________")
+        pdf.cell(34, 5, "Підпис __________")
+
+        output = pdf.output()
+        return bytes(output) if isinstance(output, (bytes, bytearray)) else output.encode("latin1")

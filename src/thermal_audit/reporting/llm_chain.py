@@ -57,7 +57,27 @@ class LLMReportGenerator:
         configured=[name for name,_,key_name,_ in _PROVIDERS if getattr(self.settings,key_name)]
         if not configured:
             logger.warning("LLM: жоден API-ключ не налаштований")
-        system="""Напиши українською інженерний звіт з розділами ## 1, ## 2, ## 3. Не вигадуй даних. ir_*_norm — нормовані 0–1, не температури. Контраст нижче 1.0 σ означає слабкий контраст. Індекс нижче 1.0 — у межах еталона. Аномалії є приводом для інструментальної перевірки, не підтвердженими дефектами. Не посилюй condition_category."""
+        system="""Підготуй українською формальний звіт за результатами термовізійного та візуального обстеження, стилістично подібний до інженерного висновку у звіті з тепловізійної зйомки будівлі. Дотримуйся цієї структури:
+# ЗВІТ ЗА РЕЗУЛЬТАТАМИ ТЕРМОВІЗІЙНОГО ТА ВІЗУАЛЬНОГО ОБСТЕЖЕННЯ (RGB + IR)
+**Ідентифікатор зразка:** <значення з даних>
+**Дата аналізу (UTC):** <значення з даних>
+**Об'єкт / адреса:** не надано, якщо цих даних немає у вхідних даних
+**Категорія технічного стану:** <condition_category дослівно>
+## 1. Мета та методика обстеження
+## 2. Результати аналізу термограми та RGB-зображення
+Включи Markdown-таблицю: Показник | Значення | Пояснення. Після таблиці дай окремо короткий аналіз IR та RGB.
+## 3. Висновок
+## 4. Рекомендації
+## 5. Обмеження
+
+Правила достовірності:
+- Не вигадуй адресу, тип об'єкта, місце зони на будівлі, температуру, умови зйомки, причину дефекту або вимірювання, яких немає у вхідних даних.
+- Цей сервіс отримує одну пару RGB та IR. Не стверджуй, що кадр показує зовнішню чи внутрішню конструкцію, якщо цього не задано.
+- Усі ir_*_norm — нормована інтенсивність 0-1, а не температура в °C. Не називай це температурним відхиленням чи тепловтратою.
+- Називай позначені ділянки «зонами відхилень/кандидатами для перевірки», а не підтвердженими дефектами.
+- ir_thermal_contrast_z нижче 1.0 σ означає слабкий контраст; thermal_score_to_normal_ratio або visual_score_to_normal_ratio нижче 1.0 означає значення в межах відповідного еталона.
+- Скопіюй condition_category без змін і не роби сильніших висновків, ніж вона дозволяє.
+- Пиши лаконічно, у стилі технічного акта. Не додавай вступу від себе та не дублюй ідентифікатор. Для інтервалів використовуй звичайний дефіс ASCII, не типографічне тире."""
         attempted=[]
         for name,url,key_name,model_env in _PROVIDERS:
             key=getattr(self.settings,key_name)
@@ -68,9 +88,10 @@ class LLMReportGenerator:
             for model in models:
                 attempted.append(f"{name}/{model}")
                 try:
-                    response=OpenAI(api_key=key,base_url=url,timeout=30,max_retries=0).chat.completions.create(model=model,temperature=.2,max_tokens=2000,messages=[{"role":"system","content":system},{"role":"user","content":str(result.quant_metrics.model_dump())}])
+                    input_data={"sample_id":result.sample_id,"analysis_date_utc":result.generated_at_utc,"object_or_address":"not provided","quant_metrics":result.quant_metrics.model_dump()}
+                    response=OpenAI(api_key=key,base_url=url,timeout=30,max_retries=0).chat.completions.create(model=model,temperature=.2,max_tokens=3000,messages=[{"role":"system","content":system},{"role":"user","content":json.dumps(input_data,ensure_ascii=False,indent=2)}])
                     text=clean_text(response.choices[0].message.content or "")
-                    if all(h in text for h in ("## 1","## 2","## 3")):
+                    if all(h in text for h in ("## 1","## 2","## 3","## 4","## 5")):
                         logger.info("LLM звіт згенеровано провайдером %s моделлю %s",name,model)
                         return text+"\n",f"{name}/{model}"
                     logger.warning("LLM %s/%s повернула порожню або неповну структуру звіту",name,model)
