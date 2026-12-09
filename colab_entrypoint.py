@@ -15,12 +15,19 @@ from thermal_audit.api.app import app
 def load_colab_secrets():
     try:
         from google.colab import userdata
-    except ImportError: return
+    except ImportError:
+        print("Colab Secrets недоступні (процес запущено поза Google Colab).")
+        return
     for name in ("GROQ_API_KEY","GEMINI_API_KEY","OPENROUTER_API_KEY","DEEPSEEK_API_KEY"):
         try:
             value=userdata.get(name)
-            if value: os.environ[name]=value.strip()
-        except Exception: pass
+            if value:
+                os.environ[name]=value.strip()
+                print(f"Colab Secret {name}: завантажено")
+            else:
+                print(f"Colab Secret {name}: порожній або не заданий")
+        except Exception as exc:
+            print(f"Colab Secret {name}: не прочитано ({type(exc).__name__}); перевірте Secret та доступ ноутбука")
 
 
 def main():

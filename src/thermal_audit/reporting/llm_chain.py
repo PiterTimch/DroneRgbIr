@@ -1,12 +1,15 @@
 import os
 import re
 import json
+import logging
 from urllib.request import Request, urlopen
 
 from openai import OpenAI
 
 from thermal_audit.config import Settings
 from thermal_audit.domain.models import AnalysisResult
+
+logger = logging.getLogger(__name__)
 
 _PROVIDERS=(
  ("groq","https://api.groq.com/openai/v1","groq_api_key","GROQ_MODEL"),
@@ -19,6 +22,10 @@ _NON_TEXT=("whisper","guard","tts","embed","image","audio","vision","moderation"
 def _models(provider: str, base_url: str, key: str, model_env: str) -> list[str]:
     forced=os.getenv(model_env,"").strip()
     if forced: return [forced]
+    if provider == "deepseek":
+        # Keep the demo's known chat model as the default; model discovery is
+        # not required for DeepSeek's OpenAI-compatible chat endpoint.
+        return ["deepseek-chat"]
     try:
         request=Request(base_url.rstrip("/")+"/models",headers={"Authorization":f"Bearer {key}"})
         with urlopen(request,timeout=10) as response: data=json.loads(response.read().decode("utf-8"))
@@ -26,8 +33,16 @@ def _models(provider: str, base_url: str, key: str, model_env: str) -> list[str]
         ids=[m for m in ids if m and not any(word in m.lower() for word in _NON_TEXT)]
         if provider=="openrouter": ids=[m for m in ids if m.endswith(":free")]
         preference=("70b","120b","versatile","llama","qwen") if provider=="groq" else ("flash","pro") if provider=="gemini" else ("deepseek","llama","qwen")
-        return sorted(ids,key=lambda m:("preview" in m.lower() or "exp" in m.lower(),next((i for i,p in enumerate(preference) if p in m.lower()),len(preference)),m))[:3]
-    except Exception: return []
+        selected=sorted(ids,key=lambda m:("preview" in m.lower() or "exp" in m.lower(),next((i for i,p in enumerate(preference) if p in m.lower()),len(preference)),m))[:3]
+        if provider == "openrouter" and not selected:
+            selected=["deepseek/deepseek-r1:free","qwen/qwen3-235b-a22b:free","mistralai/mistral-small-3.2-24b-instruct:free"]
+        logger.info("LLM %s: знайдено моделей=%d; до перевірки: %s", provider, len(ids), ", ".join(selected) or "немає")
+        return selected
+    except Exception as exc:
+        logger.warning("LLM %s: не вдалося отримати /models: %s", provider, exc)
+        if provider == "openrouter":
+            return ["deepseek/deepseek-r1:free","qwen/qwen3-235b-a22b:free","mistralai/mistral-small-3.2-24b-instruct:free"]
+        return []
 
 
 def clean_text(text: str) -> str:
@@ -39,15 +54,33 @@ class LLMReportGenerator:
     def __init__(self, settings: Settings): self.settings=settings
 
     def generate(self,result: AnalysisResult)->tuple[str,str]:
+        configured=[name for name,_,key_name,_ in _PROVIDERS if getattr(self.settings,key_name)]
+        if not configured:
+            logger.warning("LLM: жоден API-ключ не налаштований")
         system="""Напиши українською інженерний звіт з розділами ## 1, ## 2, ## 3. Не вигадуй даних. ir_*_norm — нормовані 0–1, не температури. Контраст нижче 1.0 σ означає слабкий контраст. Індекс нижче 1.0 — у межах еталона. Аномалії є приводом для інструментальної перевірки, не підтвердженими дефектами. Не посилюй condition_category."""
+        attempted=[]
         for name,url,key_name,model_env in _PROVIDERS:
             key=getattr(self.settings,key_name)
             if not key: continue
-            for model in _models(name,url,key,model_env):
+            models=_models(name,url,key,model_env)
+            if not models:
+                logger.warning("LLM %s: ключ задано, але моделей для запиту не знайдено", name)
+            for model in models:
+                attempted.append(f"{name}/{model}")
                 try:
                     response=OpenAI(api_key=key,base_url=url,timeout=30,max_retries=0).chat.completions.create(model=model,temperature=.2,max_tokens=2000,messages=[{"role":"system","content":system},{"role":"user","content":str(result.quant_metrics.model_dump())}])
                     text=clean_text(response.choices[0].message.content or "")
-                    if all(h in text for h in ("## 1","## 2","## 3")): return text+"\n",f"{name}/{model}"
-                except Exception: continue
+                    if all(h in text for h in ("## 1","## 2","## 3")):
+                        logger.info("LLM звіт згенеровано провайдером %s моделлю %s",name,model)
+                        return text+"\n",f"{name}/{model}"
+                    logger.warning("LLM %s/%s повернула порожню або неповну структуру звіту",name,model)
+                except Exception as exc:
+                    logger.warning("LLM %s/%s запит не пройшов: %s",name,model,exc)
         from thermal_audit.reporting.fallback import generate_fallback
-        return generate_fallback(result,"AI-провайдери недоступні або не задано модель; використано резервний генератор."),"deterministic-engineering-fallback"
+        if not configured:
+            note="не налаштовано API-ключі провайдерів (GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, DEEPSEEK_API_KEY); використано резервний генератор"
+        elif not attempted:
+            note="ключі задані, але жодна модель не пройшла discovery; перевірте ключі, доступ до /models або задайте *_MODEL; використано резервний генератор"
+        else:
+            note="усі перевірені LLM-моделі відхилили запит або повернули некоректний звіт ("+", ".join(attempted)+"); використано резервний генератор"
+        return generate_fallback(result,note),"deterministic-engineering-fallback"
