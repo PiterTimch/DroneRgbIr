@@ -71,6 +71,107 @@ class DecoderBlock(nn.Module):
         return self.block(torch.cat([x, skip], dim=1))
 
 
+class MultiClassSegmentationNet(nn.Module):
+    """State-dict-compatible branch from experiment2/facade_multiclass_supervised_late.py."""
+
+    def __init__(self, name: str, channels: int, classes: int):
+        super().__init__()
+        net = _resnet(name)
+        self.expand = channels == 1
+        self.full = nn.Sequential(nn.Conv2d(channels, SEG_WIDTHS[0], 3, 1, 1, bias=False),
+                                  nn.BatchNorm2d(SEG_WIDTHS[0]), nn.ReLU(inplace=True))
+        self.stem = nn.Sequential(net.conv1, net.bn1, net.relu)
+        self.pool = net.maxpool
+        self.layers = nn.ModuleList([net.layer1, net.layer2, net.layer3, net.layer4])
+        ins, skips, outs = (512, 256, 128, 64, 32), (256, 128, 64, 64, 16), (256, 128, 64, 32, 16)
+        self.decoders = nn.ModuleList([DecoderBlock(a, b, c) for a, b, c in zip(ins, skips, outs)])
+        self.head = nn.Conv2d(outs[-1], classes, 1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        full = self.full(x)
+        first = self.stem(x.repeat(1, 3, 1, 1) if self.expand else x)
+        features = [full, first]
+        y = self.pool(first)
+        for layer in self.layers:
+            y = layer(y)
+            features.append(y)
+        y = features[-1]
+        for block, skip in zip(self.decoders, features[-2::-1]):
+            y = block(y, skip)
+        return self.head(y)
+
+
+class MultiClassLateFusion(nn.Module):
+    """Two class-segmentation branches with the experiment's saved late-fusion rule."""
+
+    def __init__(self, checkpoint: dict):
+        super().__init__()
+        config = checkpoint.get("config", {})
+        encoder = str(config.get("encoder", "resnet34"))
+        names = checkpoint.get("class_names")
+        if not isinstance(names, (list, tuple)) or len(names) < 3:
+            raise ValueError("Multi-class checkpoint має містити class_names: background + щонайменше 2 класи.")
+        self.class_names = [str(name) for name in names]
+        self.class_values = [int(value) for value in checkpoint.get("class_values", range(1, len(names)))]
+        if len(self.class_values) != len(self.class_names) - 1:
+            raise ValueError("Кількість class_values не відповідає class_names.")
+        self.img_size = int(config.get("img_size", 256))
+        self.min_class_pixels = int(config.get("min_class_pixels", 16))
+        self.ir_norm = str(config.get("ir_norm", "minmax_frame"))
+        self.ir_bg_sigma = float(config.get("ir_bg_sigma", 15.0))
+        self.smooth_sigma = float(config.get("smooth_sigma", 1.0))
+        self.method = str(checkpoint.get("method", "mean"))
+        self.weight = float(checkpoint.get("weight", 0.5))
+        calibration = checkpoint.get("calibration")
+        self.calibration = None
+        if calibration is not None:
+            if not isinstance(calibration, dict) or calibration.get("type") != "convex_multinomial_logit":
+                raise ValueError("Невідомий формат калібратора злиття у checkpoint.")
+            bias = torch.as_tensor(calibration.get("bias", []), dtype=torch.float32)
+            rgb_slopes = torch.as_tensor(calibration.get("rgb_slopes", []), dtype=torch.float32)
+            ir_slopes = torch.as_tensor(calibration.get("ir_slopes", []), dtype=torch.float32)
+            if bias.numel() != len(names) or any(value.numel() not in (1, len(names)) for value in (rgb_slopes, ir_slopes)):
+                raise ValueError("Розмір калібратора не збігається з кількістю класів.")
+            if not torch.isfinite(bias).all() or not torch.isfinite(rgb_slopes).all() or not torch.isfinite(ir_slopes).all():
+                raise ValueError("Калібратор містить NaN або нескінченні значення.")
+            if (rgb_slopes < 0).any() or (ir_slopes < 0).any():
+                raise ValueError("Калібратор має від'ємні коефіцієнти гілок.")
+            self.register_buffer("calibration_bias", bias)
+            self.register_buffer("calibration_rgb_slopes", rgb_slopes.view(1, -1, 1, 1))
+            self.register_buffer("calibration_ir_slopes", ir_slopes.view(1, -1, 1, 1))
+            self.calibration = True
+        if self.method not in ("max", "mean", "convex_calibrated"):
+            raise ValueError(f"Непідтримуване late-fusion правило: {self.method}")
+        if self.method == "convex_calibrated" and not self.calibration:
+            raise ValueError("Checkpoint позначено convex_calibrated, але його коефіцієнти калібрування відсутні.")
+        state = checkpoint.get("state_dicts")
+        if not isinstance(state, dict) or not all(key in state for key in ("rgb", "ir")):
+            raise ValueError("Multi-class checkpoint має містити state_dicts['rgb'] та state_dicts['ir'].")
+        self.rgb_model = MultiClassSegmentationNet(encoder, 3, len(names))
+        self.ir_model = MultiClassSegmentationNet(encoder, 1, len(names))
+        try:
+            self.rgb_model.load_state_dict(state["rgb"], strict=True)
+            self.ir_model.load_state_dict(state["ir"], strict=True)
+        except RuntimeError as exc:
+            raise ValueError(f"Ваги не відповідають multi-class supervised late архітектурі: {exc}") from exc
+
+    def probabilities(self, rgb: torch.Tensor, ir: torch.Tensor) -> torch.Tensor:
+        if self.calibration:
+            rgb_logits = self.rgb_model(rgb).float()
+            ir_logits = self.ir_model(ir).float()
+            fused_logits = (self.calibration_bias.view(1, -1, 1, 1)
+                            + self.calibration_rgb_slopes * rgb_logits
+                            + self.calibration_ir_slopes * ir_logits)
+            probabilities = fused_logits.softmax(1)
+            return _smooth_classes(probabilities, self.smooth_sigma)
+        rgb_prob = _smooth_classes(self.rgb_model(rgb).float().softmax(1), self.smooth_sigma)
+        ir_prob = _smooth_classes(self.ir_model(ir).float().softmax(1), self.smooth_sigma)
+        if self.method == "max":
+            fused = torch.maximum(rgb_prob, ir_prob)
+            return fused / fused.sum(dim=1, keepdim=True).clamp_min(1e-8)
+        return self.weight * rgb_prob + (1.0 - self.weight) * ir_prob
+
+
 class SegmentationNet(nn.Module):
     def __init__(self, name: str, branch_channels: list[int]):
         super().__init__()
@@ -128,6 +229,19 @@ def _smooth(maps: torch.Tensor, sigma: float) -> torch.Tensor:
     value = F.pad(maps.float().unsqueeze(1), [radius] * 4, mode="reflect")
     value = F.conv2d(value, kernel.view(1, 1, 1, -1))
     return F.conv2d(value, kernel.view(1, 1, -1, 1)).squeeze(1)
+
+
+def _smooth_classes(probabilities: torch.Tensor, sigma: float) -> torch.Tensor:
+    if sigma <= 0:
+        return probabilities.float()
+    radius = int(3 * sigma + .5)
+    coords = torch.arange(-radius, radius + 1, device=probabilities.device, dtype=torch.float32)
+    kernel = torch.exp(-(coords ** 2) / (2 * sigma ** 2))
+    kernel = kernel / kernel.sum()
+    channels = probabilities.size(1)
+    value = F.pad(probabilities.float(), [radius] * 4, mode="reflect")
+    value = F.conv2d(value, kernel.view(1, 1, 1, -1).repeat(channels, 1, 1, 1), groups=channels)
+    return F.conv2d(value, kernel.view(1, 1, -1, 1).repeat(channels, 1, 1, 1), groups=channels)
 
 
 class LateFusionInference(nn.Module):
