@@ -60,6 +60,9 @@ class LLMReportGenerator:
     def __init__(self, settings: Settings): self.settings=settings
 
     def generate(self,result: AnalysisResult)->tuple[str,str]:
+        if result.analysis_kind == "multiclass":
+            from thermal_audit.reporting.fallback import generate_multiclass_fallback
+            return generate_multiclass_fallback(result),"deterministic-multiclass-engineering-report"
         configured=[name for name,_,key_name,_ in _PROVIDERS if getattr(self.settings,key_name)]
         if not configured:
             logger.warning("LLM: жоден API-ключ не налаштований")

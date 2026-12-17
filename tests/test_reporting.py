@@ -32,3 +32,15 @@ def test_clean_text_removes_think_block():
 def test_pdf_renderer_returns_pdf_bytes():
     result=sample_result(); text=generate_fallback(result)
     assert PdfRenderer().render(text,result,"test").startswith(b"%PDF")
+
+
+def test_multiclass_report_describes_findings_and_limits_heat_loss_claims():
+    result=sample_result()
+    result.analysis_kind="multiclass"
+    result.class_findings=[{"class_id":1,"class_name":"class_1","area_percent":1.2,"zone_count":2,
+                            "mean_confidence":.91,"relative_ir_contrast":.02,
+                            "zones":[{"area_percent":.7,"bounds_percent":[10,20,30,40]}]}]
+    text,model=LLMReportGenerator(Settings()).generate(result)
+    assert model=="deterministic-multiclass-engineering-report"
+    assert "class_1" in text and "тепловтрат" in text and "не є каліброваною температурою" in text
+    assert PdfRenderer().render(text,result,model).startswith(b"%PDF")
