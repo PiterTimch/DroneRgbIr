@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Обстеження фасаду RGB + IR</title>
+  <style>
+    :root{font-family:Inter,Segoe UI,Arial,sans-serif;color:#183044;background:#f2f5f7;font-synthesis:none}
+    *{box-sizing:border-box}body{margin:0}.shell{max-width:980px;margin:40px auto;padding:0 20px}
+    header{background:#12334a;color:white;padding:28px 32px;border-radius:16px 16px 0 0}h1{font-size:25px;margin:0 0 8px}header p{margin:0;color:#d5e4ec;line-height:1.5}
+    main{background:white;padding:28px 32px;border-radius:0 0 16px 16px;box-shadow:0 10px 35px #17364b12}
+    label{font-size:14px;font-weight:650;display:block;margin-bottom:7px}.field{margin-bottom:22px}select,input[type=file]{width:100%;padding:11px;border:1px solid #ccd7de;border-radius:8px;background:#fff;color:#183044}
+    .pair{border:1px solid #dce5ea;border-radius:12px;padding:18px;margin:12px 0;display:grid;grid-template-columns:1fr 1fr;gap:14px;position:relative}.pair h3{grid-column:1/-1;margin:0;color:#31566e;font-size:15px}.remove{position:absolute;right:13px;top:12px;background:transparent;color:#607782;padding:4px 8px}
+    .actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:20px}button{border:0;border-radius:8px;padding:11px 16px;background:#176b86;color:white;font-weight:650;cursor:pointer}button.secondary{background:#e8f0f3;color:#244b5d}button:disabled{opacity:.5;cursor:wait}
+    #status{color:#426174;font-size:14px;line-height:1.5}.hint{font-size:13px;color:#637986;line-height:1.5;margin:7px 0 0}.links{margin-top:16px;display:flex;gap:16px}.links a{color:#126785;font-weight:650}.error{color:#a42e2e!important}
+    @media(max-width:650px){.shell{margin:14px auto;padding:0 10px}header,main{padding:21px}.pair{grid-template-columns:1fr}.pair h3{grid-column:auto}}
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header><h1>Обстеження фасаду за RGB + IR</h1><p>Завантажте відповідні RGB та інфрачервоні кадри. Сервіс сформує один звіт Markdown і PDF з аналізом кожної пари.</p></header>
+    <main>
+      <div class="field"><label for="weight">Модель</label><select id="weight"><option value="">Завантаження списку моделей…</option></select><p class="hint" id="device"></p></div>
+      <section id="pairs"></section>
+      <div class="actions"><button id="add" class="secondary" type="button">Додати пару кадрів</button><button id="generate" type="button">Сформувати Markdown і PDF</button></div>
+      <p id="status" role="status"></p><div class="links" id="downloads"></div>
+    </main>
+  </div>
+  <script>
+    const pairs=document.querySelector('#pairs'),status=document.querySelector('#status'),downloads=document.querySelector('#downloads');
+    let pairCount=0;
+    function addPair(){pairCount++;const row=document.createElement('div');row.className='pair';row.innerHTML=`<h3>Пара ${pairCount}</h3><button class="remove" type="button" aria-label="Видалити пару">Видалити</button><div><label>RGB зображення</label><input data-kind="rgb" type="file" accept="image/*,.tif,.tiff" required></div><div><label>IR зображення</label><input data-kind="ir" type="file" accept="image/*,.tif,.tiff" required></div>`;row.querySelector('.remove').onclick=()=>{if(pairs.children.length>1)row.remove()};pairs.append(row)}
+    addPair();document.querySelector('#add').onclick=addPair;
+    async function loadWeights(){try{const [w,h]=await Promise.all([fetch('/weights'),fetch('/health')]);if(!w.ok||!h.ok)throw Error('Сервер не відповів');const data=await w.json(),health=await h.json(),select=document.querySelector('#weight');select.innerHTML='';for(const item of data.items){const option=document.createElement('option');option.value=item.id;option.textContent=`${item.filename} · ${(item.size_bytes/1048576).toFixed(0)} МБ`;select.append(option)}if(!data.items.length)select.innerHTML='<option value="">У теці weights немає моделей</option>';document.querySelector('#device').textContent=`Сервер: ${health.device}; доступно моделей: ${data.items.length}.`;}catch(error){document.querySelector('#weight').innerHTML='<option value="">Помилка з’єднання</option>';status.textContent='Не вдалося отримати моделі від API. Перевірте, що сервер запущений.';status.className='error'}}
+    document.querySelector('#generate').onclick=async()=>{downloads.innerHTML='';const rows=[...pairs.querySelectorAll('.pair')],form=new FormData(),weight=document.querySelector('#weight').value;if(!weight){status.textContent='У теці сервера не знайдено доступної моделі.';status.className='error';return}for(const [i,row] of rows.entries()){const rgb=row.querySelector('[data-kind="rgb"]').files[0],ir=row.querySelector('[data-kind="ir"]').files[0];if(!rgb||!ir){status.textContent=`Додайте обидва файли для пари ${i+1}.`;status.className='error';return}form.append('rgb_files',rgb);form.append('ir_files',ir);form.append('sample_ids',rgb.name.replace(/\.[^.]+$/,''))}form.append('weight_id',weight);const button=document.querySelector('#generate');button.disabled=true;status.className='';status.textContent=`Аналізую ${rows.length} ${rows.length===1?'пару':'пар'} кадрів…`;try{const response=await fetch('/report/batch',{method:'POST',body:form});if(!response.ok){const detail=await response.json().catch(()=>({}));throw Error(detail.detail||`Помилка сервера (${response.status})`)}const result=await response.json(),pdf=Uint8Array.from(atob(result.pdf_base64),c=>c.charCodeAt(0)),mdUrl=URL.createObjectURL(new Blob([result.markdown],{type:'text/markdown;charset=utf-8'})),pdfUrl=URL.createObjectURL(new Blob([pdf],{type:'application/pdf'}));for(const [label,url,name] of [['Завантажити звіт Markdown',mdUrl,'thermal_audit.md'],['Завантажити звіт PDF',pdfUrl,'thermal_audit.pdf']]){const a=document.createElement('a');a.href=url;a.download=name;a.textContent=label;downloads.append(a)}status.textContent=`Готово: ${result.sample_count} пар проаналізовано моделлю ${result.weight_id}.`;status.className=''}catch(error){status.textContent=error.message;status.className='error'}finally{button.disabled=false}};
+    loadWeights();
+  </script>
+</body>
+</html>

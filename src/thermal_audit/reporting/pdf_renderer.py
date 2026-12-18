@@ -1,4 +1,5 @@
 import re
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 
@@ -49,6 +50,25 @@ def _wrap(text: str, pdf: FPDF, width: float) -> list[str]:
 
 
 class PdfRenderer:
+    def render_batch(self, markdown: str, results: list[AnalysisResult], model_used: str) -> bytes:
+        from PIL import Image, ImageDraw
+
+        tiles = []
+        for result in results:
+            image = Image.open(BytesIO(result.panel_png_bytes)).convert("RGB")
+            image.thumbnail((760, 300))
+            tile = Image.new("RGB", (780, 340), "white")
+            tile.paste(image, ((780 - image.width) // 2, 28))
+            ImageDraw.Draw(tile).text((12, 8), f"Sample {len(tiles) + 1}", fill=(25, 35, 45))
+            tiles.append(tile)
+        contact = Image.new("RGB", (1560, max(340, ((len(tiles) + 1) // 2) * 340)), "white")
+        for index, tile in enumerate(tiles):
+            contact.paste(tile, ((index % 2) * 780, (index // 2) * 340))
+        stream = BytesIO()
+        contact.save(stream, format="PNG")
+        cover = replace(results[0], sample_id=f"Пакет кадрів: {len(results)}", panel_png_bytes=stream.getvalue())
+        return self.render(markdown, cover, model_used)
+
     def render(self, markdown: str, result: AnalysisResult, model_used: str) -> bytes:
         fonts = _font_paths()
 
@@ -122,19 +142,23 @@ class PdfRenderer:
             nonlocal table_rows
             if not table_rows:
                 return
-            widths = [62, 36, pdf.w - pdf.l_margin - pdf.r_margin - 98]
+            column_count = max(len(row) for row in table_rows)
+            usable = pdf.w - pdf.l_margin - pdf.r_margin
+            if column_count == 3:
+                widths = [62, 36, usable - 98]
+            elif column_count == 7:
+                widths = [usable * fraction for fraction in (.13, .09, .06, .11, .12, .22, .27)]
+            else:
+                widths = [usable / column_count] * column_count
             line_height = 4.3
             for row_index, row in enumerate(table_rows):
-                if len(row) != 3:
-                    pdf.set_font(family, "", 8)
-                    write_full(" | ".join(row), 4.5)
-                    continue
                 style = "B" if row_index == 0 else ""
                 pdf.set_font(family, style, 8)
                 cells = []
-                for index, content in enumerate(row):
+                for index, width in enumerate(widths):
+                    content = row[index] if index < len(row) else ""
                     pdf.set_font(family, "B" if row_index == 0 else "", 8)
-                    cells.append(_wrap(_plain(content), pdf, widths[index] - 2))
+                    cells.append(_wrap(_plain(content), pdf, width - 2))
                 row_height = max(map(len, cells)) * line_height + 2
                 if pdf.get_y() + row_height > pdf.page_break_trigger:
                     pdf.add_page()
