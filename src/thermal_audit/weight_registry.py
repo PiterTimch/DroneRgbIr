@@ -20,7 +20,7 @@ class WeightFile:
             "filename": self.filename,
             "size_bytes": self.size_bytes,
             "format": self.format,
-            "loader": "auto (TorchScript, full nn.Module, supervised late-fusion, PatchCore v2); інші state_dict потребують архітектури",
+            "loader": "auto (TorchScript, full nn.Module, supervised late-fusion multiclass, PatchCore v2); інші state_dict потребують архітектури",
         }
 
 

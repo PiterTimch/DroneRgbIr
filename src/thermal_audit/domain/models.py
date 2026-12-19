@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import numpy as np
@@ -47,6 +47,8 @@ class AnalysisResult:
     mask_rgb: np.ndarray
     quant_metrics: QuantMetrics
     panel_png_bytes: bytes
+    class_findings: list[dict] = field(default_factory=list)
+    analysis_kind: str = "binary"
 
     @classmethod
     def create(cls, **kwargs):
@@ -55,7 +57,8 @@ class AnalysisResult:
 
     def as_dict(self) -> dict:
         return {"sample_id": self.sample_id, "generated_at_utc": self.generated_at_utc,
-                "quant_metrics": self.quant_metrics.model_dump(), "panel_png_bytes": self.panel_png_bytes}
+                "quant_metrics": self.quant_metrics.model_dump(), "panel_png_bytes": self.panel_png_bytes,
+                "class_findings": self.class_findings, "analysis_kind": self.analysis_kind}
 
 
 class AuditReport(BaseModel):

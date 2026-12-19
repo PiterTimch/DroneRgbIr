@@ -19,10 +19,22 @@ class DetectorFactory:
                 checkpoint = torch.load(weights_path, map_location="cpu", weights_only=False)
             if isinstance(checkpoint, dict) and checkpoint.get("version") == 2 and {"rgb", "ir"}.issubset(checkpoint.get("banks", {})):
                 return PatchCoreDetector(settings, checkpoint_path=weights_path, checkpoint=checkpoint)
+            if isinstance(checkpoint, dict) and isinstance(checkpoint.get("state_dicts"), dict):
+                from thermal_audit.detectors.multiclass_late import MultiClassLateDetector
+                return MultiClassLateDetector(settings, checkpoint, weights_path)
             if isinstance(checkpoint, torch.nn.Module):
                 return SupervisedPtDetector(settings, model=checkpoint, weights_path=weights_path)
             return SupervisedPtDetector(settings, checkpoint=checkpoint, weights_path=weights_path)
         if settings.model_type == "supervised_pt":
+            import torch
+            if weights_path is not None:
+                try:
+                    checkpoint = torch.load(weights_path, map_location="cpu", weights_only=False)
+                except Exception:
+                    checkpoint = None
+                if isinstance(checkpoint, dict) and isinstance(checkpoint.get("state_dicts"), dict):
+                    from thermal_audit.detectors.multiclass_late import MultiClassLateDetector
+                    return MultiClassLateDetector(settings, checkpoint, weights_path)
             from thermal_audit.detectors.supervised_pt import SupervisedPtDetector
             return SupervisedPtDetector(settings, weights_path=weights_path)
         if settings.model_type == "patchcore":
