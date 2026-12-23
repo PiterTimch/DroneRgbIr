@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Звіт RGB + IR</title>
+  <style>
+    :root{font:16px system-ui,Segoe UI,Arial,sans-serif;color:#202a34;background:#f4f6f8}*{box-sizing:border-box}body{margin:0}.wrap{max-width:760px;margin:36px auto;padding:0 18px}main{background:#fff;border:1px solid #e0e5e9;border-radius:10px;padding:24px}h1{font-size:22px;margin:0 0 24px}label{display:block;font-size:14px;font-weight:600;margin-bottom:7px}input,select{width:100%;padding:10px;border:1px solid #cbd3da;border-radius:6px;background:white;color:inherit;font:inherit}.field{margin-bottom:20px}.hint{font-size:13px;color:#65717c;margin:7px 0 0}button{padding:10px 15px;border:0;border-radius:6px;background:#245d78;color:white;font:inherit;cursor:pointer}button:disabled{opacity:.55;cursor:wait}.actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap}#status{font-size:14px;line-height:1.5;color:#394b59}.error{color:#a32525!important}.links{display:flex;gap:16px;flex-wrap:wrap}.links a{color:#175e82}@media(max-width:520px){.wrap{margin:12px auto;padding:0 10px}main{padding:18px}}
+  </style>
+</head>
+<body>
+  <div class="wrap"><main>
+    <h1>Звіт RGB + IR</h1>
+    <div class="field"><label for="server">Адреса API сервера</label><input id="server" type="url" placeholder="https://…" autocomplete="url"><p class="hint">Вкажіть адресу API з Colab. Адреса збережеться у цьому браузері.</p></div>
+    <div class="field"><label for="weight">Вага моделі</label><select id="weight"><option value="">Спочатку отримайте список ваг</option></select></div>
+    <div class="field"><label for="rgb">RGB зображення</label><input id="rgb" type="file" accept="image/*,.tif,.tiff" multiple></div>
+    <div class="field"><label for="ir">IR зображення</label><input id="ir" type="file" accept="image/*,.tif,.tiff" multiple><p class="hint">Пари складаються за іменами файлів без розширення. Наприклад, roof.jpg і roof.tif.</p></div>
+    <div class="actions"><button id="load" type="button">Отримати ваги</button><button id="submit" type="button">Сформувати звіт</button></div>
+    <p id="status" role="status"></p><div class="links" id="downloads"></div>
+  </main></div>
+  <script>
+    const server=document.querySelector('#server'),weight=document.querySelector('#weight'),status=document.querySelector('#status'),downloads=document.querySelector('#downloads');
+    server.value=localStorage.getItem('thermalAuditServerUrl')||'';
+    function message(text,error=false){status.textContent=text;status.className=error?'error':''}
+    async function loadWeights(){const url=server.value.trim().replace(/\/+$/,'');if(!url){message('Введіть адресу API сервера.',true);return}localStorage.setItem('thermalAuditServerUrl',url);message('Отримую список ваг…');weight.innerHTML='';try{const response=await fetch(`/api/weights?server_url=${encodeURIComponent(url)}`),data=await response.json();if(!response.ok)throw Error(data.detail||'Помилка отримання ваг.');for(const item of data.items){const option=document.createElement('option');option.value=item.id;option.textContent=`${item.filename} · ${(item.size_bytes/1048576).toFixed(1)} МБ`;weight.append(option)}if(!data.items.length)throw Error('На сервері не знайдено ваг.');message(`Доступно ваг: ${data.items.length}.`)}catch(error){weight.innerHTML='<option value="">Список ваг недоступний</option>';message(error.message,true)}}
+    document.querySelector('#load').onclick=loadWeights;
+    document.querySelector('#submit').onclick=async()=>{downloads.innerHTML='';const rgb=[...document.querySelector('#rgb').files],ir=[...document.querySelector('#ir').files],selected=weight.value;if(!server.value.trim()){message('Введіть адресу API сервера.',true);return}if(!selected){message('Оберіть вагу моделі.',true);return}if(!rgb.length||!ir.length){message('Додайте RGB та IR зображення.',true);return}const form=new FormData();form.append('server_url',server.value.trim());form.append('weight_id',selected);rgb.forEach(file=>form.append('rgb_files',file));ir.forEach(file=>form.append('ir_files',file));const button=document.querySelector('#submit');button.disabled=true;message('Формую звіт…');try{const response=await fetch('/api/report',{method:'POST',body:form}),result=await response.json();if(!response.ok)throw Error(result.detail||'Помилка формування звіту.');const bytes=Uint8Array.from(atob(result.pdf_base64),char=>char.charCodeAt(0));for(const [label,blob,name] of [['PDF',new Blob([bytes],{type:'application/pdf'}),'thermal_audit.pdf'],['Markdown',new Blob([result.markdown],{type:'text/markdown;charset=utf-8'}),'thermal_audit.md']]){const link=document.createElement('a');link.href=URL.createObjectURL(blob);link.download=name;link.textContent=`Завантажити ${label}`;downloads.append(link)}message(`Готово. Пар оброблено: ${result.sample_count}.`)}catch(error){message(error.message,true)}finally{button.disabled=false}};
+  </script>
+</body>
+</html>
