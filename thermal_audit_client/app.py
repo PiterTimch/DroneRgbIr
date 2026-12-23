@@ -19,6 +19,10 @@ def normalize_server_url(value: str) -> str:
     return url
 
 
+def report_form_data(weight_id: str, pairs: list[tuple[str, str]]) -> dict[str, str | list[str]]:
+    return {"weight_id": weight_id, "sample_ids": [PurePath(rgb_name).stem for rgb_name, _ in pairs]}
+
+
 async def fetch_weights(server_url: str) -> dict:
     url = normalize_server_url(server_url)
     try:
@@ -72,7 +76,7 @@ async def report(
             ("rgb_files", (rgb_name, rgb_data, rgb_by_name[rgb_name].content_type or "application/octet-stream")),
             ("ir_files", (ir_name, ir_data, ir_by_name[ir_name].content_type or "application/octet-stream")),
         ])
-    data = [("weight_id", weight_id)] + [("sample_ids", PurePath(rgb_name).stem) for rgb_name, _ in pairs]
+    data = report_form_data(weight_id, pairs)
     try:
         async with httpx.AsyncClient(timeout=900, follow_redirects=False) as client:
             response = await client.post(f"{url}/report/batch", data=data, files=files)

@@ -2,7 +2,7 @@ import pytest
 from fastapi.testclient import TestClient
 from fastapi import HTTPException
 
-from thermal_audit_client.app import app, normalize_server_url
+from thermal_audit_client.app import app, normalize_server_url, report_form_data
 from thermal_audit_client.pairing import pair_by_name
 
 
@@ -30,6 +30,12 @@ def test_pairing_rejects_empty_inputs():
 def test_server_url_rejects_invalid_values(value):
     with pytest.raises(HTTPException):
         normalize_server_url(value)
+
+
+def test_report_form_data_is_mapping_and_preserves_repeated_sample_ids():
+    data = report_form_data("model.pt", [("Roof.JPG", "Roof.tif"), ("Wall.JPG", "Wall.tif")])
+
+    assert data == {"weight_id": "model.pt", "sample_ids": ["Roof", "Wall"]}
 
 
 def test_client_serves_page_and_rejects_unmatched_pairs_without_forwarding():
