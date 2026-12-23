@@ -23,11 +23,10 @@ def test_health():
         assert client.get("/health").json()["status"]=="ok"
 
 
-def test_web_client_is_served():
+def test_api_root_does_not_serve_client():
     with TestClient(create_app()) as client:
         response=client.get("/")
-        assert response.status_code==200
-        assert "RGB + IR" in response.text and "report/batch" in response.text and "data-kind=\"rgb\"" in response.text
+        assert response.status_code==404
 
 
 def test_swagger_report_forms_expose_weight_id():

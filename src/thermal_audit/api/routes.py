@@ -2,10 +2,9 @@ import asyncio
 import base64
 import logging
 import pathlib
-from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 from thermal_audit.api.dependencies import GPU_LOCK, get_audit_service, get_pdf_renderer, list_weights
 from thermal_audit.config import get_settings
@@ -13,12 +12,6 @@ from thermal_audit.services.audit_service import AuditService
 
 router=APIRouter()
 logger=logging.getLogger(__name__)
-
-
-@router.get("/", response_class=HTMLResponse, include_in_schema=False)
-async def web_client():
-    page = Path(__file__).resolve().parent.parent / "web" / "index.html"
-    return HTMLResponse(page.read_text(encoding="utf-8"))
 
 
 async def _process(rgb_file:UploadFile,ir_file:UploadFile,sample_id:str|None,service:AuditService):
