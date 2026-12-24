@@ -42,5 +42,5 @@ def test_multiclass_report_describes_findings_and_limits_heat_loss_claims():
                             "zones":[{"area_percent":.7,"bounds_percent":[10,20,30,40]}]}]
     text,model=LLMReportGenerator(Settings()).generate(result)
     assert model=="deterministic-multiclass-engineering-report"
-    assert "class_1" in text and "тепловтрат" in text and "не є каліброваною температурою" in text
+    assert "Cracks" in text and "class_1" not in text and "тепловтрат" in text and "не є каліброваною температурою" in text
     assert PdfRenderer().render(text,result,model).startswith(b"%PDF")

@@ -59,6 +59,7 @@ from scipy.special import logsumexp
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 MODALITIES = ("rgb", "ir")
+FACADE_CLASS_NAMES = {1: "Cracks", 2: "Erosion", 3: "Hollow Areas", 4: "Peeling", 5: "Stains"}
 CHANNELS = {"rgb": 3, "ir": 1}
 EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -321,7 +322,7 @@ def resolve_classes(records, cfg):
     if len(values) > len(PALETTE) - 1:
         raise RuntimeError(f"{len(values)} mask values found: masks may be anti-aliased; set --classes explicitly")
     given = dict(item.split("=", 1) for item in cfg.class_names.split(",") if "=" in item)
-    names = ["background"] + [given.get(str(v), f"class_{v}").strip() for v in values]
+    names = ["background"] + [given.get(str(v), FACADE_CLASS_NAMES.get(v, f"class_{v}")).strip() for v in values]
     lookup = np.zeros(256, dtype=np.uint8)
     for index, value in enumerate(values, 1):
         lookup[value] = index

@@ -103,7 +103,7 @@ class MultiClassLateDetector(BaseDetector):
                                                  round(x1 / labels.shape[1] * 100, 1),
                                                  round(y1 / labels.shape[0] * 100, 1)]})
             mean_conf = float(probabilities[class_id][mask].mean())
-            findings.append({"class_id": class_id, "class_name": name,
+            findings.append({"class_id": class_id, "class_value": model.class_values[class_id - 1], "class_name": name,
                              "area_percent": round(float(mask.mean() * 100), 3),
                              "zone_count": len(zones), "mean_confidence": round(mean_conf, 4),
                              "zones": sorted(zones, key=lambda item: item["area_percent"], reverse=True)[:8],

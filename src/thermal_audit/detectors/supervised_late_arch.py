@@ -10,6 +10,8 @@ import torch.nn.functional as F
 from PIL import Image
 from scipy import ndimage
 
+from thermal_audit.domain.class_names import display_class_name
+
 SEG_WIDTHS = (16, 64, 64, 128, 256, 512)
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
@@ -115,6 +117,7 @@ class MultiClassLateFusion(nn.Module):
         self.class_values = [int(value) for value in checkpoint.get("class_values", range(1, len(names)))]
         if len(self.class_values) != len(self.class_names) - 1:
             raise ValueError("Кількість class_values не відповідає class_names.")
+        self.class_names = [display_class_name(name, value) for name, value in zip(self.class_names, [0, *self.class_values])]
         self.img_size = int(config.get("img_size", 256))
         self.min_class_pixels = int(config.get("min_class_pixels", 16))
         self.ir_norm = str(config.get("ir_norm", "minmax_frame"))

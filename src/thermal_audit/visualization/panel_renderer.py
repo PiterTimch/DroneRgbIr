@@ -20,7 +20,7 @@ class PanelRenderer:
         axes[2].imshow(overlay); axes[2].set_title("Сегментація класів", fontsize=9)
         for axis in axes:
             axis.axis("off")
-        present = [f"{index}: {name}" for index, name in enumerate(class_names) if index > 0 and (class_map == index).any()]
+        present = [name for index, name in enumerate(class_names) if index > 0 and (class_map == index).any()]
         if present:
             fig.text(.5, .02, "   |   ".join(present), ha="center", fontsize=8)
         fig.tight_layout(rect=(0, .06, 1, 1))
